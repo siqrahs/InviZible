@@ -1,0 +1,36 @@
+name: Replace Repo with InviZible v2.7.9-beta Zip
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  replace-with-invizible:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Wipe repo except .git
+        run: |
+          find . -maxdepth 1 ! -name '.' ! -name '..' ! -name '.git' -exec rm -rf {} +
+
+      - name: Download and extract InviZible v2.7.9-beta zip
+        run: |
+          mkdir -p /tmp/dl /tmp/ext
+          curl -fsSL "https://github.com/Gedsh/InviZible/archive/refs/tags/v2.7.9-beta.zip" -o /tmp/dl/invizible-v2.7.9-beta.zip
+          unzip -q /tmp/dl/invizible-v2.7.9-beta.zip -d /tmp/ext
+          ROOT_DIR=$(ls -A /tmp/ext | head -n 1)
+          mv /tmp/ext/"$ROOT_DIR"/* /tmp/ext/"$ROOT_DIR"/.[!.]* . 2>/dev/null || true
+
+      - name: Force push fresh state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Clean wipe and replace with InviZible v2.7.9-beta"
+          git push --force origin HEAD:${{ github.ref_name }}
