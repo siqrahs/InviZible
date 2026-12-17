@@ -14,7 +14,7 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt.domain.connection_records.entities
@@ -27,15 +27,14 @@ sealed class ConnectionData(val time: Long) {
     }
 }
 
-class DnsRecord @JvmOverloads constructor(
+class DnsRecord(
     time: Long,
     val qName: String,
     val aName: String,
     val cName: String,
     val hInfo: String,
     val rCode: Int,
-    val ip: String,
-    val vpnMode: Boolean = false
+    val ip: String
 ): ConnectionData(time) {
 
     override fun equals(other: Any?): Boolean {
@@ -50,9 +49,6 @@ class DnsRecord @JvmOverloads constructor(
         if (hInfo != other.hInfo) return false
         if (rCode != other.rCode) return false
         if (ip != other.ip) return false
-        if (vpnMode != other.vpnMode) {
-            return false
-        }
 
         return true
     }
@@ -64,7 +60,6 @@ class DnsRecord @JvmOverloads constructor(
         result = 31 * result + hInfo.hashCode()
         result = 31 * result + rCode
         result = 31 * result + ip.hashCode()
-        result = 31 * result + vpnMode.hashCode()
         return result
     }
 
@@ -75,16 +70,14 @@ class DnsRecord @JvmOverloads constructor(
 
 }
 
-class PacketRecord @JvmOverloads constructor(
+class PacketRecord(
     time: Long,
     val uid: Int,
     val saddr: String,
     val daddr: String,
     val dport: Int,
     val protocol: Int = UNDEFINED,
-    val allowed: Boolean,
-    val direction: RoutingDirection = RoutingDirection.UNSPECIFIED,
-    val decision: RoutingDecision = RoutingDecision.UNSPECIFIED
+    val allowed: Boolean
 ): ConnectionData(time) {
 
     override fun equals(other: Any?): Boolean {
@@ -96,13 +89,7 @@ class PacketRecord @JvmOverloads constructor(
         if (uid != other.uid) return false
         if (saddr != other.saddr) return false
         if (daddr != other.daddr) return false
-        if (dport != other.dport) {
-            return false
-        }
         if (protocol != other.protocol) return false
-        if (direction != other.direction || decision != other.decision) {
-            return false
-        }
         return allowed == other.allowed
     }
 
@@ -110,15 +97,14 @@ class PacketRecord @JvmOverloads constructor(
         var result = uid
         result = 31 * result + saddr.hashCode()
         result = 31 * result + daddr.hashCode()
-        result = 31 * result + dport.hashCode()
         result = 31 * result + protocol.hashCode()
         result = 31 * result + allowed.hashCode()
-        result = 31 * result + direction.hashCode()
-        result = 31 * result + decision.hashCode()
         return result
     }
 
     override fun toString(): String {
         return "PacketRecord(time='$time', uid=$uid, saddr='$saddr', daddr='$daddr, protocol='$protocol', allowed='$allowed')"
     }
+
+
 }

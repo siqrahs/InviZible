@@ -14,7 +14,7 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt.domain.connection_records
@@ -28,8 +28,6 @@ import pan.alexander.tordnscrypt.R
 import pan.alexander.tordnscrypt.di.SharedPreferencesModule
 import pan.alexander.tordnscrypt.domain.connection_records.entities.ConnectionLogEntry
 import pan.alexander.tordnscrypt.domain.connection_records.entities.ConnectionProtocol
-import pan.alexander.tordnscrypt.domain.connection_records.entities.RoutingDirection
-import pan.alexander.tordnscrypt.domain.connection_records.entities.RoutingDecision
 import pan.alexander.tordnscrypt.domain.connection_records.entities.DnsLogEntry
 import pan.alexander.tordnscrypt.domain.connection_records.entities.PacketLogEntry
 import pan.alexander.tordnscrypt.iptables.Tethering
@@ -37,7 +35,6 @@ import pan.alexander.tordnscrypt.modules.ModulesStatus
 import pan.alexander.tordnscrypt.utils.Constants
 import pan.alexander.tordnscrypt.utils.apps.InstalledAppNamesStorage
 import pan.alexander.tordnscrypt.utils.enums.OperationMode
-import pan.alexander.tordnscrypt.vpn.VpnUtils
 import java.text.SimpleDateFormat
 import java.util.*
 import javax.inject.Inject
@@ -83,6 +80,14 @@ class ConnectionRecordsParser @Inject constructor(
 
         val fixTTL =
             modulesStatus.isFixTTL && modulesStatus.mode == OperationMode.ROOT_MODE && !modulesStatus.isUseModulesWithRoot
+
+        val apAddresses = if (Tethering.wifiAPAddressesRange.lastIndexOf(".") > 0) {
+            Tethering.wifiAPAddressesRange.substring(
+                0, Tethering.wifiAPAddressesRange.lastIndexOf(".")
+            )
+        } else {
+            Constants.STANDARD_AP_INTERFACE_RANGE
+        }
 
         val usbAddresses = if (Tethering.usbModemAddressesRange.lastIndexOf(".") > 0) {
             Tethering.usbModemAddressesRange.substring(
@@ -140,7 +145,7 @@ class ConnectionRecordsParser @Inject constructor(
                     " ($it)"
                 }
 
-                if (Tethering.apIsOn && fixTTL && VpnUtils.isIpInSubnet(record.saddr, Tethering.wifiAPAddressesRange)) {
+                if (Tethering.apIsOn && fixTTL && record.saddr.contains(apAddresses)) {
                     lines.append("<b>").append("WiFi").append("</b>")
                         .append(protocol).append(" → ")
                 } else if (Tethering.usbTetherOn && fixTTL && record.saddr.contains(usbAddresses)) {
@@ -185,33 +190,6 @@ class ConnectionRecordsParser @Inject constructor(
                 if (record.blocked && record.blockedByIpv6) {
                     lines.append(" ipv6")
                 }
-            }
-
-            val selectedRoute = if (record !is PacketLogEntry || record.blocked || record.decision == RoutingDecision.BLOCKED
-                || record.decision == RoutingDecision.BLOCKED_OR_FAILED
-            ) {
-                RoutingDirection.UNSPECIFIED
-            } else {
-                record.direction
-            }
-            val route = when (selectedRoute) {
-                RoutingDirection.UNSPECIFIED -> null
-                RoutingDirection.DIRECT -> "direct"
-                RoutingDirection.TOR -> "tor"
-                RoutingDirection.PROXY -> "proxy"
-                RoutingDirection.DNSCRYPT -> "dnscrypt"
-                RoutingDirection.I2P -> "i2p"
-            }
-            if (route != null) {
-                lines.append(" → ").append(route)
-            }
-            val outcome = when (record.decision) {
-                RoutingDecision.UNSPECIFIED, RoutingDecision.ALLOWED -> null
-                RoutingDecision.BLOCKED -> "blocked"
-                RoutingDecision.BLOCKED_OR_FAILED -> "blocked/failed"
-            }
-            if (outcome != null) {
-                lines.append(" → ").append(outcome)
             }
 
             lines.append("</font>")

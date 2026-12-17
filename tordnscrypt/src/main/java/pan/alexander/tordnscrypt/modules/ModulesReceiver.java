@@ -26,7 +26,7 @@ import static pan.alexander.tordnscrypt.di.SharedPreferencesModule.DEFAULT_PREFE
 import static pan.alexander.tordnscrypt.utils.Constants.IPv6_REGEX_NO_BOUNDS;
 import static pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker.getActiveNetworkHash;
 import static pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker.isActiveNetwork;
-import static pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker.isServiceOnlyCellularNetwork;
+import static pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker.isVpnNetwork;
 import static pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker.networkToId;
 import static pan.alexander.tordnscrypt.utils.connectionchecker.NetworkCheckerKt.UNKNOWN_NETWORK_HASH;
 import static pan.alexander.tordnscrypt.utils.enums.ModuleState.RUNNING;
@@ -75,7 +75,6 @@ import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import androidx.core.content.IntentCompat;
 
 import java.io.Serializable;
 import java.net.InetAddress;
@@ -95,6 +94,7 @@ import java.util.regex.Pattern;
 
 import javax.inject.Inject;
 import javax.inject.Named;
+import javax.inject.Provider;
 
 import dagger.Lazy;
 import kotlinx.coroutines.Job;
@@ -105,9 +105,7 @@ import pan.alexander.tordnscrypt.domain.preferences.PreferenceRepository;
 import pan.alexander.tordnscrypt.settings.PathVars;
 import pan.alexander.tordnscrypt.vpn.Rule;
 import pan.alexander.tordnscrypt.settings.firewall.FirewallNotification;
-import pan.alexander.tordnscrypt.domain.internet_sharing.InternetSharingInteractor;
-import pan.alexander.tordnscrypt.domain.internet_sharing.TetheringState;
-import pan.alexander.tordnscrypt.domain.internet_sharing.LocalIpv4Interface;
+import pan.alexander.tordnscrypt.utils.ap.InternetSharingChecker;
 import pan.alexander.tordnscrypt.utils.apps.InstalledAppNamesStorage;
 import pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker;
 import pan.alexander.tordnscrypt.utils.enums.OperationMode;
@@ -140,7 +138,7 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
     private final Lazy<PreferenceRepository> preferenceRepository;
     private final Lazy<SharedPreferences> defaultPreferences;
     private final Lazy<ConnectionCheckerInteractor> connectionCheckerInteractor;
-    private final InternetSharingInteractor internetSharingInteractor;
+    private final Provider<InternetSharingChecker> internetSharingChecker;
     private final CoroutineExecutor executor;
     private final Lazy<Handler> handler;
     private final Lazy<TorRestarterReconnector> torRestarterReconnector;
@@ -149,8 +147,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
 
     private Context context;
     private volatile Object commonNetworkCallback;
-    private volatile ConnectivityManager.NetworkCallback defaultMeteringCallback;
-    private volatile BroadcastReceiver defaultMeteringReceiver;
     private volatile BroadcastReceiver vpnConnectivityReceiver;
     private volatile FirewallNotification firewallNotificationReceiver;
     private final ModulesStatus modulesStatus = ModulesStatus.getInstance();
@@ -160,10 +156,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
     private volatile boolean rootVpnReceiverRegistered = false;
     private volatile boolean lock = false;
     private volatile Job checkTetheringTask;
-    private boolean sharingChecksActive;
-    private Object sharingCheckToken;
-    private boolean sharingObserverRegistered;
-    private Set<LocalIpv4Interface> lastTetheredInterfaces = Collections.emptySet();
     private volatile boolean vpnRevoked = false;
     private volatile UsageStatistic usageStatistic;
 
@@ -176,7 +168,7 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
             Lazy<PreferenceRepository> preferenceRepository,
             @Named(DEFAULT_PREFERENCES_NAME) Lazy<SharedPreferences> defaultSharedPreferences,
             Lazy<ConnectionCheckerInteractor> connectionCheckerInteractor,
-            InternetSharingInteractor internetSharingInteractor,
+            Provider<InternetSharingChecker> internetSharingChecker,
             CoroutineExecutor executor,
             Lazy<Handler> handler,
             Lazy<TorRestarterReconnector> torRestarterReconnector,
@@ -186,7 +178,7 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
         this.preferenceRepository = preferenceRepository;
         this.defaultPreferences = defaultSharedPreferences;
         this.connectionCheckerInteractor = connectionCheckerInteractor;
-        this.internetSharingInteractor = internetSharingInteractor;
+        this.internetSharingChecker = internetSharingChecker;
         this.executor = executor;
         this.handler = handler;
         this.torRestarterReconnector = torRestarterReconnector;
@@ -310,8 +302,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
             registerPowerOFF();
         }
 
-        listenConnectionSharingChanges();
-
         if (isRootMode() && !modulesStatus.isUseModulesWithRoot()) {
             if (rootVpnReceiverRegistered && modulesStatus.isFixTTL()) {
                 unlistenVpnConnectivityChanges();
@@ -334,9 +324,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
     }
 
     void unregisterReceivers() {
-
-        unlistenConnectionSharingChanges();
-        unlistenDefaultNetworkMetering();
 
         if (context == null) {
             return;
@@ -368,129 +355,24 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
     }
 
     private void registerIdleStateChanged() {
-        IntentFilter ifIdle = new IntentFilter();
-        ifIdle.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
-        context.registerReceiver(this, ifIdle);
-        commonReceiversRegistered = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            IntentFilter ifIdle = new IntentFilter();
+            ifIdle.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            context.registerReceiver(this, ifIdle);
+            commonReceiversRegistered = true;
+        }
     }
 
     private void registerConnectivityChanges() {
-        try {
-            listenNetworkChanges();
-        } catch (Exception e) {
-            logw("ModulesReceiver registerConnectivityChanges", e);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                listenNetworkChanges();
+            } catch (Exception e) {
+                logw("ModulesReceiver registerConnectivityChanges", e);
+                listenConnectivityChanges();
+            }
+        } else {
             listenConnectivityChanges();
-        }
-        if (isRootMode()) {
-            listenDefaultNetworkMetering();
-        }
-    }
-
-    private void listenDefaultNetworkMetering() {
-        modulesStatus.setNetworkMetered(true);
-        if (!tryRegisterDefaultMeteringCallback()) {
-            registerDefaultMeteringReceiver();
-        }
-    }
-
-    private boolean tryRegisterDefaultMeteringCallback() {
-        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return false;
-        }
-        ConnectivityManager.NetworkCallback callback = createDefaultMeteringCallback();
-        defaultMeteringCallback = callback;
-        try {
-            cm.registerDefaultNetworkCallback(callback);
-            return true;
-        } catch (Exception e) {
-            defaultMeteringCallback = null;
-            logw("ModulesReceiver register default metering callback", e);
-            return false;
-        }
-    }
-
-    private void registerDefaultMeteringReceiver() {
-        BroadcastReceiver receiver = new BroadcastReceiver() {
-            @Override public synchronized void onReceive(Context context, Intent intent) {
-                if (defaultMeteringReceiver == this && isRootMode()) {
-                    modulesStatus.setNetworkMetered(NetworkChecker.isMeteredNetwork(context));
-                }
-            }
-        };
-        defaultMeteringReceiver = receiver;
-        try {
-            context.registerReceiver(receiver, new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
-        } catch (Exception e) {
-            defaultMeteringReceiver = null;
-            logw("ModulesReceiver register default metering receiver", e);
-        }
-    }
-
-    private ConnectivityManager.NetworkCallback createDefaultMeteringCallback() {
-        return new ConnectivityManager.NetworkCallback() {
-            private Network currentNetwork;
-
-            private boolean isActive() {
-                return defaultMeteringCallback == this && isRootMode();
-            }
-
-            @Override public synchronized void onAvailable(@NonNull Network network) {
-                if (isActive() && !network.equals(currentNetwork)) {
-                    currentNetwork = network;
-                    modulesStatus.setNetworkMetered(true);
-                }
-            }
-
-            @Override public synchronized void onCapabilitiesChanged(
-                    @NonNull Network network, @NonNull NetworkCapabilities capabilities) {
-                if (isActive() && network.equals(currentNetwork)) {
-                    modulesStatus.setNetworkMetered(
-                            !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-                }
-            }
-
-            @Override public synchronized void onLost(@NonNull Network network) {
-                if (isActive() && network.equals(currentNetwork)) {
-                    currentNetwork = null;
-                    modulesStatus.setNetworkMetered(true);
-                }
-            }
-        };
-    }
-
-    private void unlistenDefaultNetworkMetering() {
-        ConnectivityManager.NetworkCallback callback = defaultMeteringCallback;
-        BroadcastReceiver receiver = defaultMeteringReceiver;
-        if (callback != null) {
-            synchronized (callback) {
-                defaultMeteringCallback = null;
-            }
-        }
-        if (receiver != null) {
-            synchronized (receiver) {
-                defaultMeteringReceiver = null;
-            }
-        }
-        if (callback != null) {
-            try {
-                ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-                if (cm != null) {
-                    cm.unregisterNetworkCallback(callback);
-                }
-            } catch (Exception e) {
-                logw("ModulesReceiver unregister default metering callback", e);
-            }
-        }
-        if (receiver != null) {
-            try {
-                context.unregisterReceiver(receiver);
-            } catch (Exception e) {
-                logw("ModulesReceiver unregister default metering receiver", e);
-            }
-        }
-        if (callback != null || receiver != null) {
-            modulesStatus.setNetworkMetered(true);
         }
     }
 
@@ -552,14 +434,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                 .addTransportType(TRANSPORT_CELLULAR)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            try {
-                builder.addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE);
-            } catch (IllegalArgumentException e) {
-                logw("ModulesReceiver satellite transport is unavailable");
-            }
-        }
-
         if (isVpnMode()) {
             builder.removeTransportType(NetworkCapabilities.TRANSPORT_VPN);
         } else {
@@ -600,7 +474,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
             private Object restartTask;
             private volatile int activeNetwork = 0;
             private final Map<Network, Integer> networks = new HashMap<>();
-            private final Map<Network, NetworkCapabilities> capabilitiesByNetwork = new HashMap<>();
             private volatile int savedSignalStrength = 0;
 
             @Override
@@ -608,8 +481,8 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
 
                 Boolean lastConnected = connected;
 
-                if (isExcludedNetwork(network)) {
-                    logi("ModulesReceiver available excluded network=" + network + " connected=" + lastConnected);
+                if (isVpnNetwork(cm, network)) {
+                    logi("ModulesReceiver available VPN network=" + network + " connected=" + lastConnected);
                     return;
                 } else {
                     logi("ModulesReceiver available network=" + network + " connected=" + lastConnected);
@@ -667,9 +540,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                 }
 
                 networks.put(network, networkId);
-                if (!isRootMode()) {
-                    updateNetworkMetering();
-                }
             }
 
             @Override
@@ -677,7 +547,7 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
 
                 logi("ModulesReceiver changed link properties=" + linkProperties);
 
-                if (isExcludedNetwork(network)) {
+                if (isVpnNetwork(cm, network)) {
                     return;
                 }
 
@@ -725,9 +595,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                 networkToDns.put(networkId, dns);
 
                 networks.put(network, networkId);
-                if (!isRootMode()) {
-                    updateNetworkMetering();
-                }
 
                 if (networkId == activeNetwork
                         && (legacyLinkChanged || !same(lastDns, dns) || !lastNat64.equals(nat64)
@@ -784,54 +651,11 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                 return current == UNKNOWN_NETWORK_HASH && cached != null ? cached : current;
             }
 
-            private boolean isExcludedNetwork(Network network) {
-                NetworkCapabilities capabilities = capabilitiesByNetwork.get(network);
-                if (capabilities == null && cm != null) {
-                    capabilities = cm.getNetworkCapabilities(network);
-                    if (capabilities != null) {
-                        capabilitiesByNetwork.put(network, capabilities);
-                    }
-                }
-                return capabilities != null
-                        && (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                        || isServiceOnlyCellularNetwork(capabilities));
-            }
-
             private void updateProbeNetwork(@Nullable Network network) {
                 if (!Objects.equals(network, probeNetwork)) {
                     probeNetwork = network;
                     connectionCheckerInteractor.get().onNetworkChanged();
                 }
-            }
-
-            private void updateNetworkMetering() {
-                boolean metered = true;
-                boolean selectedValidated = false;
-                int selectedTransport = UNKNOWN_NETWORK_HASH;
-                for (Map.Entry<Network, Integer> entry : networks.entrySet()) {
-                    int transport = entry.getValue();
-                    if (transport == UNKNOWN_NETWORK_HASH) {
-                        continue;
-                    }
-                    NetworkCapabilities capabilities = capabilitiesByNetwork.get(entry.getKey());
-                    if (isServiceOnlyCellularNetwork(capabilities)) {
-                        continue;
-                    }
-                    boolean networkValidated = capabilities != null
-                            && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                    boolean networkMetered = capabilities == null
-                            || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
-                    // Match the VPN's validated-first Ethernet/Wi-Fi/cellular/satellite preference.
-                    if (networkValidated && !selectedValidated
-                            || networkValidated == selectedValidated && transport < selectedTransport) {
-                        selectedValidated = networkValidated;
-                        selectedTransport = transport;
-                        metered = networkMetered;
-                    } else if (networkValidated == selectedValidated && transport == selectedTransport) {
-                        metered |= networkMetered;
-                    }
-                }
-                modulesStatus.setNetworkMetered(metered);
             }
 
             private String getNat64Prefix(LinkProperties linkProperties) {
@@ -924,18 +748,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                     return;
                 }
 
-                if (isServiceOnlyCellularNetwork(networkCapabilities)) {
-                    if (networks.containsKey(network)) {
-                        onLost(network);
-                    }
-                    capabilitiesByNetwork.put(network, networkCapabilities);
-                    return;
-                }
-                NetworkCapabilities previousCapabilities = capabilitiesByNetwork.put(network, networkCapabilities);
-                if (isServiceOnlyCellularNetwork(previousCapabilities)) {
-                    onAvailable(network);
-                }
-
                 int networkId = networkToId(networkCapabilities);
                 Integer cachedId = networks.get(network);
                 if (networkId == UNKNOWN_NETWORK_HASH && cachedId != null) networkId = cachedId;
@@ -1019,16 +831,12 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                 }
 
                 networks.put(network, networkId);
-                if (!isRootMode()) {
-                    updateNetworkMetering();
-                }
 
             }
 
             @Override
             public void onLost(@NonNull Network network) {
 
-                capabilitiesByNetwork.remove(network);
                 Integer lostId = networks.remove(network);
                 if (lostId == null) {
                     logi("ModulesReceiver lost untracked network=" + network);
@@ -1056,9 +864,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
                     savedSignalStrength = 0;
                 }
                 setNetworkAvailable(connected);
-                if (!isRootMode()) {
-                    updateNetworkMetering();
-                }
 
                 if (network.equals(probeNetwork)) {
                     updateProbeNetwork(null);
@@ -1338,10 +1143,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
 
         Object network = intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK_INFO);
 
-        if (!isRootMode()) {
-            modulesStatus.setNetworkMetered(NetworkChecker.isMeteredNetwork(context));
-        }
-
         if (isVpnMode()) {
             // Filter VPN connectivity changes
             int networkType = intent.getIntExtra(ConnectivityManager.EXTRA_NETWORK_TYPE, ConnectivityManager.TYPE_DUMMY);
@@ -1397,47 +1198,8 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
         }
     }
 
-    private void listenConnectionSharingChanges() {
-        setSharingChecksActive(isRootMode());
-        if (isRootMode() && !sharingObserverRegistered) {
-            internetSharingInteractor.addListener(sharingStateChanged);
-            sharingObserverRegistered = true;
-        } else if (!isRootMode() && sharingObserverRegistered) {
-            internetSharingInteractor.removeListener(sharingStateChanged);
-            sharingObserverRegistered = false;
-        }
-    }
-
-    private void unlistenConnectionSharingChanges() {
-        setSharingChecksActive(false);
-        if (sharingObserverRegistered) {
-            internetSharingInteractor.removeListener(sharingStateChanged);
-            sharingObserverRegistered = false;
-        }
-    }
-
-    private final Runnable sharingStateChanged = () -> {
-        if (context != null && isRootMode()) {
-            checkInternetSharingState(new Intent(AP_STATE_FILTER_ACTION));
-        }
-    };
-
-    private synchronized void setSharingChecksActive(boolean active) {
-        sharingChecksActive = active;
-        if (!active) {
-            sharingCheckToken = null;
-            if (checkTetheringTask != null) {
-                checkTetheringTask.cancel(null);
-                checkTetheringTask = null;
-            }
-            lastTetheredInterfaces = Collections.emptySet();
-        }
-    }
-
     @SuppressWarnings("unchecked")
     private synchronized void checkInternetSharingState(Intent intent) {
-
-        if (!sharingChecksActive) return;
 
         if (checkTetheringTask != null && !checkTetheringTask.isCompleted()) {
             if (TETHER_STATE_FILTER_ACTION.equals(intent.getAction())) {
@@ -1447,77 +1209,53 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
             }
         }
 
-        final Object token = new Object();
-        sharingCheckToken = token;
         checkTetheringTask = executor.execute("ModulesReceiver checkTetheringTask", () -> {
-            boolean wifiAccessPointOn;
-            boolean usbTetherOn;
-            LocalIpv4Interface hotspot;
-            Set<LocalIpv4Interface> tetheredInterfaces;
+            boolean wifiAccessPointOn = false;
+            boolean usbTetherOn = false;
             String action = intent.getAction();
 
             try {
 
                 List<String> tetherList = null;
-                Serializable serializable = IntentCompat.getSerializableExtra(intent, EXTRA_ACTIVE_TETHER, Serializable.class);
-                if (serializable == null) serializable = IntentCompat.getSerializableExtra(intent, "activeArray", Serializable.class);
+                Serializable serializable = intent.getSerializableExtra(EXTRA_ACTIVE_TETHER);
                 if (serializable instanceof List) {
-                    tetherList = (List<String>) serializable;
-                } else if (serializable instanceof String[]) {
-                    tetherList = java.util.Arrays.asList((String[]) serializable);
+                    tetherList = (List<String>) intent.getSerializableExtra(EXTRA_ACTIVE_TETHER);
                 }
 
                 TimeUnit.SECONDS.sleep(DELAY_BEFORE_CHECKING_INTERNET_SHARING_SEC);
 
-                InternetSharingInteractor interactor = internetSharingInteractor;
-                synchronized (this) {
-                    if (!sharingChecksActive || sharingCheckToken != token) return null;
-                    if (tetherList != null) {
-                        interactor.setTetherInterfaceNames(tetherList);
-                    } else if (TETHER_STATE_FILTER_ACTION.equals(action)) {
-                        interactor.setTetherInterfaceNames(null);
-                    }
+                InternetSharingChecker checker = internetSharingChecker.get();
+                if (tetherList != null) {
+                    checker.setTetherInterfaceName(tetherList);
+                } else if (TETHER_STATE_FILTER_ACTION.equals(action)) {
+                    checker.setTetherInterfaceName(null);
                 }
-                TetheringState state = interactor.getTetheringState();
-                hotspot = state.getHotspot();
-                wifiAccessPointOn = hotspot != null;
-                usbTetherOn = state.getUsbTetherOn();
-                tetheredInterfaces = new HashSet<>(interactor.getTetheredIpv4Interfaces());
+                checker.updateData();
+                wifiAccessPointOn = checker.isApOn();
+                usbTetherOn = checker.isUsbTetherOn();
 
             } catch (InterruptedException ignored) {
                 logi("ModulesReceiver checkInternetSharingState action " + action + " interrupted");
-                Thread.currentThread().interrupt();
-                return null;
             } catch (Exception e) {
                 loge("ModulesReceiver checkInternetSharingState exception", e);
-                return null;
             }
 
-            synchronized (this) {
-                if (!sharingChecksActive || sharingCheckToken != token) return null;
+            PreferenceRepository preferences = preferenceRepository.get();
 
-                PreferenceRepository preferences = preferenceRepository.get();
+            if (wifiAccessPointOn && !preferences.getBoolPreference(WIFI_ACCESS_POINT_IS_ON)) {
+                preferences.setBoolPreference(WIFI_ACCESS_POINT_IS_ON, true);
+                modulesStatus.setIptablesRulesUpdateRequested(context, true);
+            } else if (!wifiAccessPointOn && preferences.getBoolPreference(WIFI_ACCESS_POINT_IS_ON)) {
+                preferences.setBoolPreference(WIFI_ACCESS_POINT_IS_ON, false);
+                modulesStatus.setIptablesRulesUpdateRequested(context, true);
+            }
 
-                if (!lastTetheredInterfaces.equals(tetheredInterfaces)) {
-                    modulesStatus.setIptablesRulesUpdateRequested(context, true);
-                }
-                lastTetheredInterfaces = tetheredInterfaces;
-
-                if (wifiAccessPointOn && !preferences.getBoolPreference(WIFI_ACCESS_POINT_IS_ON)) {
-                    preferences.setBoolPreference(WIFI_ACCESS_POINT_IS_ON, true);
-                    modulesStatus.setIptablesRulesUpdateRequested(context, true);
-                } else if (!wifiAccessPointOn && preferences.getBoolPreference(WIFI_ACCESS_POINT_IS_ON)) {
-                    preferences.setBoolPreference(WIFI_ACCESS_POINT_IS_ON, false);
-                    modulesStatus.setIptablesRulesUpdateRequested(context, true);
-                }
-
-                if (usbTetherOn && !preferences.getBoolPreference(PreferenceKeys.USB_MODEM_IS_ON)) {
-                    preferences.setBoolPreference(PreferenceKeys.USB_MODEM_IS_ON, true);
-                    ModulesStatus.getInstance().setIptablesRulesUpdateRequested(context, true);
-                } else if (!usbTetherOn && preferences.getBoolPreference(PreferenceKeys.USB_MODEM_IS_ON)) {
-                    preferences.setBoolPreference(PreferenceKeys.USB_MODEM_IS_ON, false);
-                    ModulesStatus.getInstance().setIptablesRulesUpdateRequested(context, true);
-                }
+            if (usbTetherOn && !preferences.getBoolPreference(PreferenceKeys.USB_MODEM_IS_ON)) {
+                preferences.setBoolPreference(PreferenceKeys.USB_MODEM_IS_ON, true);
+                ModulesStatus.getInstance().setIptablesRulesUpdateRequested(context, true);
+            } else if (!usbTetherOn && preferences.getBoolPreference(PreferenceKeys.USB_MODEM_IS_ON)) {
+                preferences.setBoolPreference(PreferenceKeys.USB_MODEM_IS_ON, false);
+                ModulesStatus.getInstance().setIptablesRulesUpdateRequested(context, true);
             }
 
             logi("ModulesReceiver " +
@@ -1752,9 +1490,6 @@ public class ModulesReceiver extends BroadcastReceiver implements OnInternetConn
     }
 
     private void setNetworkAvailable(boolean available) {
-        if (!available && !isRootMode()) {
-            modulesStatus.setNetworkMetered(true);
-        }
         connectionCheckerInteractor.get().setNetworkConnectionResult(available);
     }
 

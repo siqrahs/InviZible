@@ -14,7 +14,7 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt.iptables;
@@ -37,8 +37,7 @@ import pan.alexander.tordnscrypt.domain.preferences.PreferenceRepository;
 import pan.alexander.tordnscrypt.modules.ModulesStatus;
 import pan.alexander.tordnscrypt.settings.PathVars;
 import pan.alexander.tordnscrypt.utils.Constants;
-import pan.alexander.tordnscrypt.domain.internet_sharing.InternetSharingInteractor;
-import pan.alexander.tordnscrypt.domain.internet_sharing.TetheringState;
+import pan.alexander.tordnscrypt.utils.ap.InternetSharingChecker;
 import pan.alexander.tordnscrypt.utils.preferences.PreferenceKeys;
 import pan.alexander.tordnscrypt.vpn.VpnUtils;
 
@@ -59,6 +58,7 @@ import static pan.alexander.tordnscrypt.utils.preferences.PreferenceKeys.TOR_TET
 
 import javax.inject.Inject;
 import javax.inject.Named;
+import javax.inject.Provider;
 
 public class Tethering {
     private final Context context;
@@ -84,7 +84,7 @@ public class Tethering {
     @Inject
     public Lazy<PreferenceRepository> preferenceRepository;
     @Inject
-    public InternetSharingInteractor internetSharingInteractor;
+    public Provider<InternetSharingChecker> internetSharingChecker;
 
     private String iptables = "iptables ";
 
@@ -767,16 +767,17 @@ public class Tethering {
     }
 
     void setInterfaceNames() {
-        TetheringState state = internetSharingInteractor.getTetheringState();
-        apIsOn = state.getHotspot() != null;
-        usbTetherOn = state.getUsbTetherOn();
-        ethernetOn = state.getEthernetOn();
-        wifiAPAddressesRange = state.getWifiAPAddressesRange();
-        usbModemAddressesRange = state.getUsbModemAddressesRange();
-        vpnInterfaceName = state.getVpnInterfaceName();
-        wifiAPInterfaceName = state.getWifiAPInterfaceName();
-        usbModemInterfaceName = state.getUsbModemInterfaceName();
-        ethernetInterfaceName = state.getEthernetInterfaceName();
+        InternetSharingChecker checker = internetSharingChecker.get();
+        checker.updateData();
+        apIsOn = checker.isApOn();
+        usbTetherOn = checker.isUsbTetherOn();
+        ethernetOn = checker.isEthernetOn();
+        wifiAPAddressesRange = checker.getWifiAPAddressesRange();
+        usbModemAddressesRange = checker.getUsbModemAddressesRange();
+        vpnInterfaceName = checker.getVpnInterfaceName();
+        wifiAPInterfaceName = checker.getWifiAPInterfaceName();
+        usbModemInterfaceName = checker.getUsbModemInterfaceName();
+        ethernetInterfaceName = checker.getEthernetInterfaceName();
     }
 
     List<String> fixTTLCommands() {
@@ -796,13 +797,16 @@ public class Tethering {
                 iptables + "-D FORWARD -j DROP 2> /dev/null || true",
                 iptables + "-I FORWARD -j DROP",
                 "echo 64 > /proc/sys/net/ipv4/ip_default_ttl 2> /dev/null || true",
-                getClearHotspotTtlRules(),
+                "ip rule delete from " + wifiAPAddressesRange + " lookup 63 2> /dev/null || true",
                 "ip rule delete from " + usbModemAddressesRange + " lookup 62 2> /dev/null || true",
                 "ip rule delete from " + addressLocalPC + " lookup 64 2> /dev/null || true",
+                "ip route delete default dev " + vpnInterfaceName + " scope link table 63 2> /dev/null || true",
                 "ip route delete default dev " + vpnInterfaceName + " scope link table 62 2> /dev/null || true",
                 "ip route delete default dev " + vpnInterfaceName + " scope link table 64 2> /dev/null || true",
+                "ip route delete " + wifiAPAddressesRange + " dev " + wifiAPInterfaceName + " scope link table 63 2> /dev/null || true",
                 "ip route delete " + usbModemAddressesRange + " dev " + usbModemInterfaceName + " scope link table 62 2> /dev/null || true",
                 "ip route delete " + addressLocalPC + " dev " + ethernetInterfaceName + " scope link table 64 2> /dev/null || true",
+                "ip route delete broadcast 255.255.255.255 dev " + wifiAPInterfaceName + " scope link table 63 2> /dev/null || true",
                 "ip route delete broadcast 255.255.255.255 dev " + usbModemInterfaceName + " scope link table 62 2> /dev/null || true",
                 "ip route delete broadcast 255.255.255.255 dev " + ethernetInterfaceName + " scope link table 64 2> /dev/null || true",
                 iptables + "-D FORWARD -j " + FILTER_FORWARD_CORE + " 2> /dev/null || true",
@@ -857,13 +861,13 @@ public class Tethering {
 
         if (ethernetOn) {
             commands = new ArrayList<>(Arrays.asList(
-                    getClearHotspotTtlRules(),
+                    "ip rule delete from " + wifiAPAddressesRange + " lookup 63 2> /dev/null || true",
                     "ip rule delete from " + usbModemAddressesRange + " lookup 62 2> /dev/null || true",
                     "ip rule delete from " + addressLocalPC + " lookup 64 2> /dev/null || true"
             ));
         } else {
             commands = new ArrayList<>(Arrays.asList(
-                    getClearHotspotTtlRules(),
+                    "ip rule delete from " + wifiAPAddressesRange + " lookup 63 2> /dev/null || true",
                     "ip rule delete from " + usbModemAddressesRange + " lookup 62 2> /dev/null || true"
                     //iptables + "-D " + FILTER_FORWARD_CORE + " -o !" + vpnInterfaceName + " -j REJECT 2> /dev/null || true",
                     //iptables + "-t nat -D POSTROUTING -o " + vpnInterfaceName + " -j MASQUERADE || true"
@@ -886,7 +890,6 @@ public class Tethering {
         if (!apIsOn) {
             for (int i = 0; i < commands.size(); i++) {
                 String command = commands.get(i);
-                if (getClearHotspotTtlRules().equals(command)) continue;
                 if (command.contains(wifiAPInterfaceName) || command.contains(wifiAPAddressesRange) || command.contains("table 63")) {
                     commands.set(i, "");
                 }
@@ -903,12 +906,6 @@ public class Tethering {
         }
 
         return commands;
-    }
-
-    // Table 63 belongs to hotspot TTL routing; remove every old selector before replacing its routes.
-    String getClearHotspotTtlRules() {
-        return "while ip rule delete lookup 63 2> /dev/null; do :; done; "
-                + "ip route flush table 63 2> /dev/null || true";
     }
 
     private String removeRedundantSymbols(StringBuilder stringBuilder) {

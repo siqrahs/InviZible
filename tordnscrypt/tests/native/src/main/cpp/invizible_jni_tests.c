@@ -44,11 +44,7 @@ time_t __wrap_time(time_t *result) {
 extern jclass clsPacket, clsAllowed, clsRR, clsUsage;
 extern jfieldID fidAllowed, fidRport, fidRcode, fidUsageReceived;
 jobject __real_create_packet(const struct arguments *, jint, jint, const char *,
-        const char *, jint, const char *, jint, const char *, jint, jboolean
-#ifdef INVIZIBLE_DNS_QUERY_POLICY
-        , const char *
-#endif
-        );
+        const char *, jint, const char *, jint, const char *, jint, jboolean);
 struct allowed *__real_is_address_allowed(const struct arguments *, jobject);
 void __real_dns_resolved(const struct arguments *, const char *, const char *, const char *,
         const char *, const char *, int);
@@ -197,20 +193,10 @@ static void exercise(int kind, enum fault operation, int occurrence) {
     struct arguments args = {.env = &env, .instance = (jobject) 1};
     if (kind == 0) {
         jobject packet = __real_create_packet(&args, 4, 6, "", "127.0.0.1", 1234,
-                "127.0.0.1", 80, "", 1, 1
-#ifdef INVIZIBLE_DNS_QUERY_POLICY
-                , "example.com"
-#endif
-                );
+                "127.0.0.1", 80, "", 1, 1);
         assert((packet == NULL) == (hit != 0));
         release_ref(&env, packet);
-        assert(hit ? writes == 0 : writes ==
-#ifdef INVIZIBLE_DNS_QUERY_POLICY
-                12
-#else
-                11
-#endif
-                );
+        assert(hit ? writes == 0 : writes == 11);
     } else if (kind == 1 || kind == 4) {
         struct allowed *result = __real_is_address_allowed(&args, new_ref());
         assert((result == NULL) == (hit != 0));
@@ -321,12 +307,7 @@ void test_jni_allocation_failures(int kind) {
     clsPacket = clsAllowed = clsRR = clsUsage = (jclass) 1;
     // Fail every individual class, object, string, field, and UTF acquisition.
     const int counts[][6] = {
-#ifdef INVIZIBLE_DNS_QUERY_POLICY
-        {0, 0, 1, 5, 0, 12},
-#else
-        {0, 0, 1, 4, 0, 11},
-#endif
-        {0, 1, 0, 0, 1, 2},
+        {0, 0, 1, 4, 0, 11}, {0, 1, 0, 0, 1, 2},
         {0, 1, 1, 5, 0, 7}, {0, 1, 1, 1, 0, 8}
     };
     for (enum fault operation = CLASS_REF; operation <= FIELD_ID; operation++) {

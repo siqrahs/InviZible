@@ -27,6 +27,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.telephony.TelephonyManager
 import androidx.annotation.RequiresApi
+import androidx.core.net.ConnectivityManagerCompat
 import pan.alexander.tordnscrypt.modules.ModulesStatus
 import pan.alexander.tordnscrypt.utils.enums.OperationMode
 import pan.alexander.tordnscrypt.utils.logger.Logger.loge
@@ -37,8 +38,7 @@ private const val DEFAULT_MTU = 1400
 private const val ETHERNET_NETWORK_HASH = 1
 private const val WIFI_NETWORK_HASH = 2
 private const val CELLULAR_NETWORK_HASH = 3
-private const val SATELLITE_NETWORK_HASH = 4
-const val UNKNOWN_NETWORK_HASH = 5
+const val UNKNOWN_NETWORK_HASH = 4
 private val MTU_REGEX = Regex("\\d{4}")
 
 @Suppress("deprecation")
@@ -49,99 +49,99 @@ object NetworkChecker {
         try {
             val connectivityManager = context.getConnectivityManager()
             var capabilities: NetworkCapabilities? = null
-            if (connectivityManager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
                 capabilities = connectivityManager.getNetworkCapabilities(
                     connectivityManager.activeNetwork
                 )
             }
 
-            if (capabilities != null && !isRootMode()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && capabilities != null && !isRootMode()) {
                 hasActiveTransport(capabilities)
-            } else connectivityManager?.allNetworks?.let {
-                for (network in it) {
-                    val networkCapabilities =
-                        connectivityManager.getNetworkCapabilities(network)
-                    if (networkCapabilities != null && hasActiveTransport(networkCapabilities)) {
-                        return true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
+                connectivityManager.allNetworks.let {
+                    for (network in it) {
+                        val networkCapabilities =
+                            connectivityManager.getNetworkCapabilities(network)
+                        if (networkCapabilities != null && hasActiveTransport(networkCapabilities)) {
+                            return true
+                        }
                     }
+                    return connectivityManager.activeNetworkInfo?.isConnected ?: false
                 }
-                return !isServiceOnlyCellularNetwork(capabilities)
-                        && connectivityManager.activeNetworkInfo?.isConnected == true
-            } ?: (connectivityManager?.let { it.activeNetworkInfo?.isConnected ?: false } ?: true)
+
+            } else {
+                connectivityManager?.let { it.activeNetworkInfo?.isConnected ?: false } ?: true
+            }
         } catch (e: Exception) {
             loge("NetworkChecker isNetworkAvailable", e)
             false
         }
 
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
     private fun hasActiveTransport(capabilities: NetworkCapabilities): Boolean =
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                (hasCellularOrSatelliteTransport(capabilities)
-                        && !isServiceOnlyCellularNetwork(capabilities)
+                (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        && isCellularInternetMayBeAvailable(capabilities)
                         || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                         || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
 
 
-    // Satellite internet uses the existing mobile-data and roaming policies.
     @JvmStatic
     @JvmOverloads
     fun isCellularActive(context: Context, checkAllNetworks: Boolean = false): Boolean =
         try {
             val connectivityManager = context.getConnectivityManager()
             var capabilities: NetworkCapabilities? = null
-            if (connectivityManager != null && !checkAllNetworks) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && connectivityManager != null
+                && !checkAllNetworks
+            ) {
                 capabilities = connectivityManager.getNetworkCapabilities(
                     connectivityManager.activeNetwork
                 )
             }
 
-            if (capabilities != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && capabilities != null) {
                 hasCellularTransport(capabilities)
-            } else connectivityManager?.allNetworks?.let {
-                for (network in it) {
-                    val networkCapabilities =
-                        connectivityManager.getNetworkCapabilities(network)
-                    if (networkCapabilities != null && hasCellularTransport(networkCapabilities)) {
-                        return true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
+                connectivityManager.allNetworks.let {
+                    for (network in it) {
+                        val networkCapabilities =
+                            connectivityManager.getNetworkCapabilities(network)
+                        if (networkCapabilities != null && hasCellularTransport(networkCapabilities)) {
+                            return true
+                        }
                     }
+                    return connectivityManager.activeNetworkInfo?.type == ConnectivityManager.TYPE_MOBILE
                 }
-                val activeCapabilities = connectivityManager.getNetworkCapabilities(
-                    connectivityManager.activeNetwork
-                )
-                return !isServiceOnlyCellularNetwork(activeCapabilities)
-                        && connectivityManager.activeNetworkInfo?.type == ConnectivityManager.TYPE_MOBILE
-            } ?: (connectivityManager?.activeNetworkInfo?.type == ConnectivityManager.TYPE_MOBILE)
+
+            } else {
+                connectivityManager?.activeNetworkInfo?.type == ConnectivityManager.TYPE_MOBILE
+            }
         } catch (e: java.lang.Exception) {
             loge("NetworkChecker isCellularActive", e)
             false
         }
 
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
     private fun hasCellularTransport(capabilities: NetworkCapabilities): Boolean =
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                hasCellularOrSatelliteTransport(capabilities)
-                && !isServiceOnlyCellularNetwork(capabilities)
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                && isCellularInternetMayBeAvailable(capabilities)
 
-    private fun hasSatelliteTransport(capabilities: NetworkCapabilities): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_SATELLITE)
-
-    private fun hasCellularOrSatelliteTransport(capabilities: NetworkCapabilities): Boolean =
-        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                || hasSatelliteTransport(capabilities)
 
     @JvmStatic
     fun isRoaming(context: Context): Boolean =
         try {
             val connectivityManager = context.getConnectivityManager()
             var capabilities: NetworkCapabilities? = null
-            if (connectivityManager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
                 capabilities = connectivityManager.getNetworkCapabilities(
                     connectivityManager.activeNetwork
                 )
             }
 
-            if (isServiceOnlyCellularNetwork(capabilities)) {
-                false
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && capabilities != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && capabilities != null) {
                 hasRoamingTransport(capabilities)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && connectivityManager != null) {
                 connectivityManager.allNetworks.let {
@@ -160,12 +160,10 @@ object NetworkChecker {
             } else {
                 connectivityManager?.activeNetworkInfo?.let {
                     it.type == ConnectivityManager.TYPE_MOBILE && it.isRoaming
-                } ?: if (isCellularActive(context, true)) {
+                } ?: run {
                     val telephonyManager =
                         context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
                     telephonyManager?.isNetworkRoaming ?: false
-                } else {
-                    false
                 }
             }
         } catch (e: Exception) {
@@ -177,8 +175,8 @@ object NetworkChecker {
     @RequiresApi(Build.VERSION_CODES.P)
     private fun hasRoamingTransport(capabilities: NetworkCapabilities): Boolean =
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                hasCellularOrSatelliteTransport(capabilities)
-                && !isServiceOnlyCellularNetwork(capabilities)
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                && isCellularInternetMayBeAvailable(capabilities)
                 && !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)
 
     @JvmStatic
@@ -187,29 +185,38 @@ object NetworkChecker {
         try {
             val connectivityManager = context.getConnectivityManager()
             var capabilities: NetworkCapabilities? = null
-            if (connectivityManager != null && !checkAllNetworks) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && connectivityManager != null
+                && !checkAllNetworks
+            ) {
                 capabilities = connectivityManager.getNetworkCapabilities(
                     connectivityManager.activeNetwork
                 )
             }
 
-            if (capabilities != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && capabilities != null) {
                 hasWifiTransport(capabilities)
-            } else connectivityManager?.allNetworks?.let {
-                for (network in it) {
-                    val networkCapabilities =
-                        connectivityManager.getNetworkCapabilities(network)
-                    if (networkCapabilities != null && hasWifiTransport(networkCapabilities)) {
-                        return true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
+                connectivityManager.allNetworks.let {
+                    for (network in it) {
+                        val networkCapabilities =
+                            connectivityManager.getNetworkCapabilities(network)
+                        if (networkCapabilities != null && hasWifiTransport(networkCapabilities)) {
+                            return true
+                        }
                     }
+                    return connectivityManager.activeNetworkInfo?.type == ConnectivityManager.TYPE_WIFI
                 }
-                return connectivityManager.activeNetworkInfo?.type == ConnectivityManager.TYPE_WIFI
-            } ?: (connectivityManager?.activeNetworkInfo?.type == ConnectivityManager.TYPE_WIFI)
+
+            } else {
+                connectivityManager?.activeNetworkInfo?.type == ConnectivityManager.TYPE_WIFI
+            }
         } catch (e: Exception) {
             loge("NetworkChecker isWifiActive", e)
             false
         }
 
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
     private fun hasWifiTransport(capabilities: NetworkCapabilities): Boolean =
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
@@ -219,30 +226,35 @@ object NetworkChecker {
         try {
             val connectivityManager = context.getConnectivityManager()
             var capabilities: NetworkCapabilities? = null
-            if (connectivityManager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
                 capabilities = connectivityManager.getNetworkCapabilities(
                     connectivityManager.activeNetwork
                 )
             }
 
-            if (capabilities != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && capabilities != null) {
                 hasEthernetTransport(capabilities)
-            } else connectivityManager?.allNetworks?.let {
-                for (network in it) {
-                    val networkCapabilities =
-                        connectivityManager.getNetworkCapabilities(network)
-                    if (networkCapabilities != null && hasEthernetTransport(networkCapabilities)) {
-                        return true
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
+                connectivityManager.allNetworks.let {
+                    for (network in it) {
+                        val networkCapabilities =
+                            connectivityManager.getNetworkCapabilities(network)
+                        if (networkCapabilities != null && hasEthernetTransport(networkCapabilities)) {
+                            return true
+                        }
                     }
+                    return connectivityManager.activeNetworkInfo?.type == ConnectivityManager.TYPE_ETHERNET
                 }
-                return connectivityManager.activeNetworkInfo?.type == ConnectivityManager.TYPE_ETHERNET
+
+            } else {
+                connectivityManager?.activeNetworkInfo?.type == ConnectivityManager.TYPE_ETHERNET
             }
-                ?: (connectivityManager?.activeNetworkInfo?.type == ConnectivityManager.TYPE_ETHERNET)
         } catch (e: Exception) {
             loge("NetworkChecker isEthernetActive", e)
             false
         }
 
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
     private fun hasEthernetTransport(capabilities: NetworkCapabilities): Boolean =
         capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
@@ -253,27 +265,26 @@ object NetworkChecker {
             val connectivityManager = context.getConnectivityManager()
 
             var capabilities: NetworkCapabilities? = null
-            if (connectivityManager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
                 capabilities = connectivityManager.getNetworkCapabilities(
                     connectivityManager.activeNetwork
                 )
             }
 
-            if (ModulesStatus.getInstance().mode == OperationMode.VPN_MODE
-                && capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-            ) {
-                val underlying = getAvailableNetworksSorted(context).firstOrNull()
-                val underlyingCapabilities = underlying?.let {
-                    connectivityManager?.getNetworkCapabilities(it)
-                }
-                underlyingCapabilities == null
-                        || !underlyingCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                        || !underlyingCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O && capabilities != null) {
-                connectivityManager?.isActiveNetworkMetered ?: true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                capabilities?.let {
+                    if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                        false
+                    } else if (connectivityManager != null) {
+                        ConnectivityManagerCompat.isActiveNetworkMetered(connectivityManager)
+                    } else {
+                        isCellularActive(context)
+                    }
+                } ?: isCellularActive(context)
+            } else if (connectivityManager != null) {
+                ConnectivityManagerCompat.isActiveNetworkMetered(connectivityManager)
             } else {
-                capabilities == null
-                        || !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                true
             }
         } catch (e: Exception) {
             loge("NetworkChecker isMeteredNetwork", e)
@@ -285,16 +296,21 @@ object NetworkChecker {
         try {
             val connectivityManager = context.getConnectivityManager()
 
-            connectivityManager?.allNetworks?.let {
-                for (network in it) {
-                    val networkCapabilities =
-                        connectivityManager.getNetworkCapabilities(network)
-                    if (networkCapabilities != null && hasVpnTransport(networkCapabilities)) {
-                        return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && connectivityManager != null) {
+                connectivityManager.allNetworks.let {
+                    for (network in it) {
+                        val networkCapabilities =
+                            connectivityManager.getNetworkCapabilities(network)
+                        if (networkCapabilities != null && hasVpnTransport(networkCapabilities)) {
+                            return true
+                        }
                     }
+                    return false
                 }
-                return false
-            } ?: false
+
+            } else {
+                false
+            }
         } catch (e: Exception) {
             loge("NetworkChecker isVpnActive", e)
             false
@@ -303,21 +319,27 @@ object NetworkChecker {
     private fun getVpnInterfaceName(context: Context): String = try {
         val connectivityManager = context.getConnectivityManager()
 
-        connectivityManager?.allNetworks?.let {
-            for (network in it) {
-                val networkCapabilities =
-                    connectivityManager.getNetworkCapabilities(network)
-                if (networkCapabilities != null && hasVpnTransport(networkCapabilities)) {
-                    return connectivityManager.getLinkProperties(network)?.interfaceName ?: ""
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && connectivityManager != null) {
+            connectivityManager.allNetworks.let {
+                for (network in it) {
+                    val networkCapabilities =
+                        connectivityManager.getNetworkCapabilities(network)
+                    if (networkCapabilities != null && hasVpnTransport(networkCapabilities)) {
+                        return connectivityManager.getLinkProperties(network)?.interfaceName ?: ""
+                    }
                 }
+                return ""
             }
-            return ""
-        } ?: ""
+
+        } else {
+            ""
+        }
     } catch (e: Exception) {
         loge("NetworkChecker getVpnInterfaceName", e)
         ""
     }
 
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
     private fun hasVpnTransport(capabilities: NetworkCapabilities): Boolean =
         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
 
@@ -355,6 +377,7 @@ object NetworkChecker {
 
 
     @JvmStatic
+    @RequiresApi(Build.VERSION_CODES.M)
     fun isCaptivePortalDetected(context: Context): Boolean =
         try {
             val connectivityManager = context.getConnectivityManager()
@@ -386,29 +409,44 @@ object NetworkChecker {
 
         try {
             val connectivityManager = context.getConnectivityManager()
-            if (connectivityManager != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && connectivityManager != null) {
                 for (network in connectivityManager.allNetworks) {
                     val capabilities = connectivityManager.getNetworkCapabilities(network)
                     if (capabilities != null
+                        && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                         && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                        && !isServiceOnlyCellularNetwork(capabilities)) {
-                        val transport = networkToId(capabilities)
-                        if (transport != UNKNOWN_NETWORK_HASH) {
-                            val priority = if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                                transport
-                            } else {
-                                transport + SATELLITE_NETWORK_HASH
-                            }
-                            networks[priority] = network
+                    ) {
+                        when {
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                                networks[1] = network
+
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ->
+                                networks[2] = network
+
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                                    && isCellularInternetMayBeAvailable(capabilities) ->
+                                networks[3] = network
+                        }
+                    } else if (capabilities != null
+                        && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    ) {
+                        when {
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+                                networks[4] = network
+
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ->
+                                networks[5] = network
+
+                            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                                    && isCellularInternetMayBeAvailable(capabilities) ->
+                                networks[6] = network
                         }
                     }
                 }
 
                 if (networks.isEmpty()) {
                     connectivityManager.activeNetwork?.let {
-                        if (!isServiceOnlyCellularNetwork(connectivityManager.getNetworkCapabilities(it))) {
-                            networks[1] = it
-                        }
+                        networks[1] = it
                     }
                 }
             }
@@ -420,21 +458,16 @@ object NetworkChecker {
         return networks.values.toTypedArray()
     }
 
-    @JvmStatic
-    fun isServiceOnlyCellularNetwork(capabilities: NetworkCapabilities?): Boolean {
-        return !(capabilities == null
-                || !hasCellularOrSatelliteTransport(capabilities)
-                || capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                || capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_DUN)
-                || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_ENTERPRISE))
-                && (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_IMS)
-                || capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_EIMS)
-                || capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_MMS)
-                || capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_SUPL))
+    //This is required because the cellular interface may only be available for ims
+    private fun isCellularInternetMayBeAvailable(capabilities: NetworkCapabilities): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        return true
     }
 
     @JvmStatic
+    @RequiresApi(Build.VERSION_CODES.M)
     fun getCurrentActiveInterface(context: Context): String = try {
         val connectivityManager = context.getConnectivityManager()
         if (connectivityManager != null) {
@@ -452,6 +485,7 @@ object NetworkChecker {
     }
 
     @JvmStatic
+    @RequiresApi(Build.VERSION_CODES.M)
     fun getUnderlyingVpnActiveInterface(context: Context): String = try {
         val connectivityManager = context.getConnectivityManager()
         if (connectivityManager != null) {
@@ -478,7 +512,14 @@ object NetworkChecker {
         connectivityManager: ConnectivityManager?,
         network: Network?
     ): Boolean {
-        return connectivityManager == null || connectivityManager.activeNetwork == network
+        if (connectivityManager == null) {
+            return true
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            connectivityManager.activeNetwork == network
+        } else {
+            true
+        }
     }
 
     @JvmStatic
@@ -508,7 +549,6 @@ object NetworkChecker {
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> ETHERNET_NETWORK_HASH
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> WIFI_NETWORK_HASH
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> CELLULAR_NETWORK_HASH
-            hasSatelliteTransport(capabilities) -> SATELLITE_NETWORK_HASH
             else -> UNKNOWN_NETWORK_HASH
         }
 }

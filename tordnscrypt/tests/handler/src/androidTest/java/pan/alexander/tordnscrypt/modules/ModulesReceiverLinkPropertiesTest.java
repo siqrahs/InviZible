@@ -19,11 +19,8 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.os.Handler;
-import android.os.Build;
-import android.os.Bundle;
 import android.os.Looper;
 import android.os.Message;
 import android.os.Parcel;
@@ -34,7 +31,6 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.core.content.IntentCompat;
 
 import org.junit.Test;
-import org.junit.Assume;
 import org.junit.runner.RunWith;
 
 import java.lang.reflect.Field;
@@ -72,7 +68,7 @@ import pan.alexander.tordnscrypt.settings.PathVars;
 import pan.alexander.tordnscrypt.utils.executors.CoroutineExecutor;
 import pan.alexander.tordnscrypt.utils.filemanager.FileManager;
 
-/** Exercises the real network callback; only the opt-in live test registers it. */
+/** Runs the real network callback without registering it or starting a VPN service. */
 @RunWith(AndroidJUnit4.class)
 public final class ModulesReceiverLinkPropertiesTest {
     private static Object field(Object target, String name) throws Exception {
@@ -92,7 +88,6 @@ public final class ModulesReceiverLinkPropertiesTest {
         final OperationMode savedMode = status.getMode();
         final ModuleState savedDnsState = status.getDnsCryptState();
         final ModuleState savedTorState = status.getTorState();
-        final boolean savedMetered = status.isNetworkMetered();
         final Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
         final SharedPreferences preferences = target.getSharedPreferences("link-reload-regression", 0);
         final List<Runnable> scheduledWork = new ArrayList<>();
@@ -114,7 +109,6 @@ public final class ModulesReceiverLinkPropertiesTest {
         final Network network = network(60000);
         final ConnectivityManager.NetworkCallback callback;
         final ModulesReceiver receiver;
-        ConnectivityManager liveConnectivity;
         final ExecutorService worker = Executors.newSingleThreadExecutor();
         final ExecutorCoroutineDispatcher dispatcher = ExecutorsKt.from(worker);
         final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
@@ -233,21 +227,6 @@ public final class ModulesReceiverLinkPropertiesTest {
                     .putString(DNSCRYPT_DNS64_PREFIX, prefix).commit());
         }
 
-        void registerLiveCallback(ConnectivityManager manager) {
-            status.setDnsCryptState(ModuleState.STOPPED);
-            status.setTorState(ModuleState.STOPPED);
-            acceptScheduledWork = false;
-            NetworkRequest request = new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    .build();
-            run(() -> manager.registerNetworkCallback(request, callback, new Handler(Looper.getMainLooper())));
-            liveConnectivity = manager;
-        }
-
         void assertPrefix(String prefix) {
             assertEquals(prefix, preferences.getString(DNSCRYPT_DNS64_PREFIX, ""));
             assertTrue(preferences.getBoolean(DNSCRYPT_DNS64, false));
@@ -256,9 +235,6 @@ public final class ModulesReceiverLinkPropertiesTest {
         }
 
         @Override public void close() {
-            if (liveConnectivity != null) {
-                run(() -> liveConnectivity.unregisterNetworkCallback(callback));
-            }
             run(() -> handler.removeCallbacksAndMessages(null));
             dispatcher.close();
             status.setTorState(savedTorState);
@@ -274,364 +250,7 @@ public final class ModulesReceiverLinkPropertiesTest {
             assertTrue(!configRoot.exists() || configRoot.delete());
             status.setMode(savedMode);
             status.setDnsCryptState(savedDnsState);
-            status.setNetworkMetered(savedMetered);
             assertTrue(preferences.edit().clear().commit());
-        }
-    }
-
-    @Test public void liveVpnModeMeteringFollowsPhysicalNetworks() throws Exception {
-        Assume.assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O);
-        Assume.assumeTrue("true".equals(InstrumentationRegistry.getArguments()
-                .getString("liveVpnMetering")));
-        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        ConnectivityManager manager = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        assertNotNull(manager);
-        try (Fixture fixture = new Fixture(false, manager)) {
-            fixture.registerLiveCallback(manager);
-            awaitVpnMetering(fixture, manager, NetworkCapabilities.TRANSPORT_WIFI, false);
-            reportVpnStage("wifi_ready", manager);
-            awaitVpnMetering(fixture, manager, NetworkCapabilities.TRANSPORT_CELLULAR, true);
-            reportVpnStage("cellular_ready", manager);
-            awaitVpnMetering(fixture, manager, NetworkCapabilities.TRANSPORT_WIFI, false);
-            reportVpnStage("wifi_returned", manager);
-            awaitVpnMetering(fixture, manager, -1, true);
-            reportVpnStage("network_lost", manager);
-            awaitVpnMetering(fixture, manager, NetworkCapabilities.TRANSPORT_WIFI, false);
-            reportVpnStage("wifi_restored", manager);
-        }
-    }
-
-    private static void awaitVpnMetering(Fixture fixture, ConnectivityManager manager,
-                                        int transport, boolean metered) throws InterruptedException {
-        long deadline = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(3);
-        while (SystemClock.elapsedRealtime() < deadline) {
-            NetworkCapabilities active = manager.getNetworkCapabilities(manager.getActiveNetwork());
-            boolean activeVpn = active != null && active.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
-            boolean vpnPresent = false;
-            boolean physicalInternet = false;
-            boolean matchingPhysical = false;
-            for (Network network : manager.getAllNetworks()) {
-                NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
-                if (capabilities == null) {
-                    continue;
-                }
-                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    vpnPresent = true;
-                } else if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                    physicalInternet = true;
-                    if (transport >= 0 && capabilities.hasTransport(transport)
-                            && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                            && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != metered) {
-                        matchingPhysical = true;
-                    }
-                }
-            }
-            boolean expectedNetwork = transport < 0
-                    ? vpnPresent && !physicalInternet : activeVpn && matchingPhysical;
-            if (expectedNetwork && fixture.status.isNetworkMetered() == metered) {
-                return;
-            }
-            Thread.sleep(100);
-        }
-        fail("VPN mode did not reach physical transport=" + transport
-                + " metered=" + metered + "; cached=" + fixture.status.isNetworkMetered());
-    }
-
-    private static void reportVpnStage(String stage, ConnectivityManager manager) {
-        NetworkCapabilities capabilities = manager.getNetworkCapabilities(manager.getActiveNetwork());
-        Bundle status = new Bundle();
-        status.putString("vpn_metering_stage", stage);
-        status.putBoolean("vpn_unmetered", capabilities != null
-                && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-        InstrumentationRegistry.getInstrumentation().sendStatus(2, status);
-    }
-
-    @Test public void connectivityCallbacksRefreshMeteringAndLossDisablesLookups() throws Exception {
-        try (Fixture fixture = new Fixture(false, null)) {
-            boolean expected = true;
-            fixture.status.setNetworkMetered(!expected);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, capabilities()));
-            assertEquals(expected, fixture.status.isNetworkMetered());
-            fixture.status.setNetworkMetered(false);
-            fixture.run(() -> fixture.callback.onLost(fixture.network));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.status.setNetworkMetered(!expected);
-            fixture.run(() -> fixture.callback.onAvailable(fixture.network));
-            assertEquals(expected, fixture.status.isNetworkMetered());
-        }
-    }
-
-    @Test public void unmeteredVpnDoesNotHideMeteredCellularNetwork() throws Exception {
-        Network vpn = network(60001);
-        Network cellular = network(60002);
-        NetworkCapabilities vpnCapabilities = capabilities(new NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-        NetworkCapabilities metered = capabilities(new NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        try (Fixture fixture = new Fixture(false, cm)) {
-            fixture.status.setNetworkMetered(false);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(cellular, metered));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(vpn, vpnCapabilities));
-            assertTrue(fixture.status.isNetworkMetered());
-            Network wifi = network(60003);
-            NetworkCapabilities unvalidatedWifi = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(wifi, unvalidatedWifi));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onAvailable(wifi));
-            assertTrue(fixture.status.isNetworkMetered());
-            NetworkCapabilities unmetered = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(wifi, unmetered));
-            assertFalse(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(cellular, metered));
-            assertFalse(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(wifi));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(cellular));
-            assertTrue(fixture.status.isNetworkMetered());
-        }
-    }
-
-    @Test public void secondaryCellularNetworkCannotClearPrimaryValidation() throws Exception {
-        try (Fixture fixture = new Fixture(false, null)) {
-            Network primary = network(60004);
-            Network secondary = network(60005);
-            Network wifi = network(60006);
-            NetworkCapabilities primaryCapabilities = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            NetworkCapabilities secondaryCapabilities = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            NetworkCapabilities wifiCapabilities = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(primary, primaryCapabilities));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(wifi, wifiCapabilities));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(secondary, secondaryCapabilities));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(secondary));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(primary));
-            assertFalse(fixture.status.isNetworkMetered());
-        }
-    }
-
-    @Test public void physicalMeteringSelectionDoesNotOverrideRootDefault() throws Exception {
-        try (Fixture fixture = new Fixture(false, null)) {
-            NetworkCapabilities wifi = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, wifi));
-            assertFalse(fixture.status.isNetworkMetered());
-            fixture.status.setMode(OperationMode.ROOT_MODE);
-            fixture.status.setNetworkMetered(true);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, wifi));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.status.setMode(VPN_MODE);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, wifi));
-            assertFalse(fixture.status.isNetworkMetered());
-        }
-    }
-
-    @Test public void satelliteMeteringFollowsCapabilitiesAndPreservesWifiPreference() throws Exception {
-        Assume.assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM);
-        try (Fixture fixture = new Fixture(false, null)) {
-            NetworkCapabilities satellite = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, satellite));
-            assertTrue(fixture.networkAvailable);
-            assertFalse(fixture.status.isNetworkMetered());
-            NetworkCapabilities meteredSatellite = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, meteredSatellite));
-            assertTrue(fixture.status.isNetworkMetered());
-            Network wifi = network(60010);
-            NetworkCapabilities wifiCapabilities = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(wifi, wifiCapabilities));
-            assertFalse(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(wifi));
-            assertTrue(fixture.networkAvailable);
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(fixture.network));
-            assertFalse(fixture.networkAvailable);
-        }
-    }
-
-    @Test public void satelliteCannotOverwriteCellularValidationOrMetering() throws Exception {
-        Assume.assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM);
-        try (Fixture fixture = new Fixture(false, null)) {
-            NetworkCapabilities cellular = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
-            NetworkCapabilities satellite = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            Network other = network(60011);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, cellular));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(other, satellite));
-            assertTrue(fixture.status.isNetworkMetered());
-            fixture.run(() -> fixture.callback.onLost(other));
-            assertTrue(fixture.networkAvailable);
-            assertTrue(fixture.status.isNetworkMetered());
-            assertTrue(((java.util.Set<?>) field(fixture.callback, "validated"))
-                    .contains(NetworkChecker.networkToId(cellular)));
-            fixture.run(() -> fixture.callback.onLost(fixture.network));
-            assertFalse(fixture.networkAvailable);
-        }
-    }
-
-    @Test public void satelliteServiceLossAndRecoveryReconcileConnectivity() throws Exception {
-        Assume.assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM);
-        try (Fixture fixture = new Fixture(false, null)) {
-            NetworkCapabilities internet = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_MMS)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET));
-            NetworkCapabilities service = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_SATELLITE)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_MMS));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, internet));
-            assertTrue(fixture.networkAvailable);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, service));
-            assertFalse(fixture.networkAvailable);
-            fixture.run(() -> fixture.callback.onAvailable(fixture.network));
-            assertFalse(fixture.networkAvailable);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, internet));
-            assertTrue(fixture.networkAvailable);
-            fixture.run(() -> fixture.callback.onLost(fixture.network));
-            assertFalse(fixture.networkAvailable);
-        }
-    }
-
-    @Test public void imsOnlyCellularNetworkDoesNotEnableReverseLookups() throws Exception {
-        try (Fixture fixture = new Fixture(false, null)) {
-            Network ims = network(60007);
-            NetworkCapabilities imsCapabilities = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_IMS)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(ims, imsCapabilities));
-            assertTrue(fixture.status.isNetworkMetered());
-            assertFalse(fixture.networkAvailable);
-            fixture.run(() -> fixture.callback.onAvailable(ims));
-            fixture.run(() -> fixture.callback.onLinkPropertiesChanged(ims, new LinkProperties()));
-            assertFalse(fixture.networkAvailable);
-            assertTrue(fixture.commands.isEmpty());
-            assertEquals(0, fixture.networkChanges);
-            assertTrue(((Map<?, ?>) field(fixture.callback, "networks")).isEmpty());
-            fixture.run(() -> fixture.callback.onLost(ims));
-            assertTrue(fixture.status.isNetworkMetered());
-            assertTrue(((Map<?, ?>) field(fixture.callback, "capabilitiesByNetwork")).isEmpty());
-        }
-    }
-
-    @Test public void cellularInternetLossAndRecoveryReconcileConnectivity() throws Exception {
-        try (Fixture fixture = new Fixture(false, null)) {
-            NetworkCapabilities internet = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_IMS)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET));
-            NetworkCapabilities ims = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_IMS)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, internet));
-            assertTrue(fixture.networkAvailable);
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, ims));
-            assertFalse(fixture.networkAvailable);
-            assertTrue(((Map<?, ?>) field(fixture.callback, "networks")).isEmpty());
-            int commandsAfterLoss = fixture.commands.size();
-            fixture.run(() -> fixture.callback.onLinkPropertiesChanged(fixture.network, new LinkProperties()));
-            assertFalse(fixture.networkAvailable);
-            assertEquals(commandsAfterLoss, fixture.commands.size());
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, internet));
-            assertTrue(fixture.networkAvailable);
-            assertTrue(fixture.commands.size() > commandsAfterLoss);
-            assertEquals(1, ((Map<?, ?>) field(fixture.callback, "networks")).size());
-        }
-    }
-
-    @Test public void imsChangesDoNotDisturbWifiOrKeepCellularConnected() throws Exception {
-        try (Fixture fixture = new Fixture(false, null)) {
-            Network imsNetwork = network(60008);
-            NetworkCapabilities wifi = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
-            NetworkCapabilities ims = capabilities(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_IMS)
-                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET));
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, wifi));
-            assertTrue(fixture.networkAvailable);
-            int changes = fixture.networkChanges;
-            int commands = fixture.commands.size();
-            fixture.run(() -> fixture.callback.onCapabilitiesChanged(imsNetwork, ims));
-            fixture.run(() -> fixture.callback.onAvailable(imsNetwork));
-            assertTrue(fixture.networkAvailable);
-            assertFalse(fixture.status.isNetworkMetered());
-            assertEquals(changes, fixture.networkChanges);
-            assertEquals(commands, fixture.commands.size());
-            fixture.run(() -> fixture.callback.onLost(fixture.network));
-            assertFalse(fixture.networkAvailable);
-            assertTrue(fixture.status.isNetworkMetered());
-        }
-    }
-
-    @Test public void cellularWithoutInternetFlagRemainsAvailableAcrossCallbacks() throws Exception {
-        int[] roles = {-1, NetworkCapabilities.NET_CAPABILITY_DUN, NetworkCapabilities.NET_CAPABILITY_FOTA};
-        for (int role : roles) {
-            try (Fixture fixture = new Fixture(false, null)) {
-                NetworkRequest.Builder builder = new NetworkRequest.Builder()
-                        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
-                if (role >= 0) {
-                    builder.addCapability(role);
-                }
-                if (role == NetworkCapabilities.NET_CAPABILITY_DUN) {
-                    builder.addCapability(NetworkCapabilities.NET_CAPABILITY_IMS);
-                }
-                NetworkCapabilities cellular = capabilities(builder);
-                fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, cellular));
-                assertTrue(fixture.networkAvailable);
-                fixture.run(() -> fixture.callback.onAvailable(fixture.network));
-                fixture.run(() -> fixture.callback.onLinkPropertiesChanged(fixture.network, new LinkProperties()));
-                assertTrue(fixture.networkAvailable);
-                assertEquals(1, ((Map<?, ?>) field(fixture.callback, "networks")).size());
-                Network wifi = network(60009);
-                fixture.run(() -> fixture.callback.onCapabilitiesChanged(wifi,
-                        capabilities(NetworkCapabilities.TRANSPORT_WIFI)));
-                fixture.run(() -> fixture.callback.onLost(wifi));
-                assertTrue("Cellular network must remain available for role " + role, fixture.networkAvailable);
-                fixture.run(() -> fixture.callback.onLost(fixture.network));
-                assertFalse(fixture.networkAvailable);
-            }
         }
     }
 
@@ -710,30 +329,21 @@ public final class ModulesReceiverLinkPropertiesTest {
     }
 
     private static NetworkCapabilities capabilities() {
-        return capabilities(new NetworkRequest.Builder());
+        try {
+            return NetworkCapabilities.class.getConstructor().newInstance();
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError("Cannot construct NetworkCapabilities fixture", error);
+        }
     }
 
     private static NetworkCapabilities capabilities(int transport) {
-        NetworkRequest.Builder builder = new NetworkRequest.Builder().addTransportType(transport);
-        if (transport == NetworkCapabilities.TRANSPORT_CELLULAR) {
-            builder.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
-        }
-        return capabilities(builder);
-    }
-
-    @SuppressWarnings("deprecation")
-    private static NetworkCapabilities capabilities(NetworkRequest.Builder builder) {
-        Parcel parcel = Parcel.obtain();
+        NetworkCapabilities result = capabilities();
         try {
-            // API 23-27 include a Parcelable class header; API 28+ write capabilities directly.
-            builder.build().writeToParcel(parcel, 0);
-            parcel.setDataPosition(0);
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-                return parcel.readParcelable(NetworkCapabilities.class.getClassLoader());
-            }
-            return NetworkCapabilities.CREATOR.createFromParcel(parcel);
-        } finally {
-            parcel.recycle();
+            NetworkCapabilities.class.getMethod("addTransportType", int.class)
+                    .invoke(result, transport);
+            return result;
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError("Cannot set NetworkCapabilities transport", error);
         }
     }
 
@@ -920,10 +530,12 @@ public final class ModulesReceiverLinkPropertiesTest {
         for (boolean vpnTransport : new boolean[]{false, true}) {
             for (boolean notVpn : new boolean[]{false, true}) {
                 try (Fixture fixture = new Fixture(false, null)) {
-                    NetworkRequest.Builder builder = new NetworkRequest.Builder();
-                    if (vpnTransport) builder.addTransportType(NetworkCapabilities.TRANSPORT_VPN);
-                    if (!notVpn) builder.removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
-                    NetworkCapabilities supplied = capabilities(builder);
+                    NetworkCapabilities supplied = vpnTransport
+                            ? capabilities(NetworkCapabilities.TRANSPORT_VPN) : capabilities();
+                    if (!notVpn) {
+                        NetworkCapabilities.class.getMethod("removeCapability", int.class)
+                                .invoke(supplied, NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
+                    }
                     assertEquals(notVpn, supplied.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN));
                     assertEquals(vpnTransport, supplied.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
                     fixture.run(() -> fixture.callback.onCapabilitiesChanged(fixture.network, supplied));

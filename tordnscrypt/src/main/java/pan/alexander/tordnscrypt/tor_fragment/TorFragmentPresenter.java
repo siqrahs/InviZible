@@ -168,7 +168,6 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
             setTorInstalled(false);
         }
 
-        refreshNewTorIdentityIcon();
         registerZoomGestureDetector();
     }
 
@@ -250,7 +249,7 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
         setFixedReadyState(false);
         setFixedErrorState(false);
 
-        refreshNewTorIdentityIcon();
+        showNewTorIdentityIcon(false);
     }
 
     @Override
@@ -258,7 +257,6 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
         if (isActive()) {
             view.setTorStatus(R.string.wrong, R.color.textModuleStatusColorAlert);
             modulesStatus.setTorState(FAULT);
-            refreshNewTorIdentityIcon();
         }
     }
 
@@ -323,7 +321,6 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
         }
 
         fixedModuleState = currentModuleState;
-        refreshNewTorIdentityIcon();
     }
 
     private void setTorStoppedBySystem() {
@@ -375,10 +372,8 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
     @Override
     public void onTorLogUpdated(@NonNull LogDataModel torLogData) {
         final String lastLines = torLogData.getLines();
-        int linesLength = lastLines.length();
 
-        if (lastLines.isEmpty()
-                || torLogData.equals(savedLogData) && savedLinesLength == linesLength) {
+        if (lastLines.isEmpty()) {
             if (isActive()) {
                 view.getFragmentActivity().runOnUiThread(() -> {
                     if (isActive()) {
@@ -386,6 +381,12 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
                     }
                 });
             }
+            return;
+        }
+
+        int linesLength = lastLines.length();
+
+        if (torLogData.equals(savedLogData) && savedLinesLength == linesLength) {
             return;
         }
 
@@ -409,7 +410,6 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
             }
 
             if (torLogData.equals(savedLogData)) {
-                refreshTorState();
                 return;
             }
 
@@ -459,6 +459,8 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
             setTorRunning();
 
             displayLog();
+
+            showNewTorIdentityIcon(true);
 
             setFixedReadyState(true);
             setFixedErrorState(false);
@@ -691,9 +693,9 @@ public class TorFragmentPresenter implements TorFragmentPresenterInterface,
         torLogAutoScroll = allowed;
     }
 
-    private void refreshNewTorIdentityIcon() {
+    private void showNewTorIdentityIcon(boolean show) {
         if (isActive() && view.getFragmentActivity() instanceof MainActivity mainActivity) {
-            mainActivity.invalidateMenu();
+            mainActivity.showNewTorIdentityIcon(show);
         }
     }
 

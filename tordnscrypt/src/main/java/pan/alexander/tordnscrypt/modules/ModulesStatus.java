@@ -54,7 +54,6 @@ public final class ModulesStatus {
     private volatile boolean torReady;
     private volatile boolean itpdReady;
     private volatile boolean deviceInteractive = true;
-    private volatile boolean networkMetered = true;
 
     private static volatile ModulesStatus modulesStatus;
 
@@ -221,13 +220,5 @@ public final class ModulesStatus {
 
     public void setDeviceInteractive(boolean interactive) {
         this.deviceInteractive = interactive;
-    }
-
-    public boolean isNetworkMetered() {
-        return networkMetered;
-    }
-
-    public void setNetworkMetered(boolean metered) {
-        networkMetered = metered;
     }
 }

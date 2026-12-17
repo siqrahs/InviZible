@@ -14,7 +14,7 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt.domain.connection_records
@@ -24,19 +24,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
-import android.os.SystemClock
+import android.os.Build
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.preference.PreferenceManager
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runInterruptible
 import pan.alexander.tordnscrypt.domain.connection_records.entities.ConnectionData
 import pan.alexander.tordnscrypt.domain.connection_records.entities.ConnectionLogEntry
-import pan.alexander.tordnscrypt.domain.connection_records.entities.RoutingDecision
 import pan.alexander.tordnscrypt.domain.connection_records.entities.ConnectionProtocol.TCP
 import pan.alexander.tordnscrypt.domain.connection_records.entities.DnsLogEntry
 import pan.alexander.tordnscrypt.domain.connection_records.entities.DnsRecord
@@ -53,7 +46,6 @@ import pan.alexander.tordnscrypt.settings.tor_apps.ApplicationData.Companion.SPE
 import pan.alexander.tordnscrypt.utils.Constants.HOST_NAME_REGEX
 import pan.alexander.tordnscrypt.utils.Constants.LOOPBACK_ADDRESS
 import pan.alexander.tordnscrypt.utils.Constants.META_ADDRESS
-import pan.alexander.tordnscrypt.utils.Constants.PLAINTEXT_DNS_PORT
 import pan.alexander.tordnscrypt.utils.connectionchecker.NetworkChecker
 import pan.alexander.tordnscrypt.utils.connectivitycheck.ConnectivityCheckManager
 import pan.alexander.tordnscrypt.utils.enums.ModuleState
@@ -67,17 +59,13 @@ import pan.alexander.tordnscrypt.vpn.VpnUtils.isIpInLanRange
 import pan.alexander.tordnscrypt.vpn.service.ServiceVPN.LINES_IN_DNS_QUERY_RAW_RECORDS
 import pan.alexander.tordnscrypt.vpn.service.VpnBuilder
 import java.io.IOException
-import java.util.Collections
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentSkipListSet
 import javax.inject.Inject
 
 private const val REVERSE_LOOKUP_QUEUE_CAPACITY = 32
 private const val IP_TO_HOST_ADDRESS_MAP_SIZE = LINES_IN_DNS_QUERY_RAW_RECORDS
-private const val DNS_REVERSE_LOOKUP_IPV4_SUFFIX = ".in-addr.arpa"
-private const val DNS_REVERSE_LOOKUP_IPV6_SUFFIX = ".ip6.arpa"
-private const val REVERSE_LOOKUP_SUCCESS_TTL_MS = 15 * 60_000L
-private const val REVERSE_LOOKUP_FAILURE_TTL_MS = 30_000L
+private const val DNS_REVERSE_LOOKUP_SUFFIX = ".in-addr.arpa"
 
 class ConnectionRecordsConverter @Inject constructor(
     private val context: Context,
@@ -97,7 +85,7 @@ class ConnectionRecordsConverter @Inject constructor(
     private var blockIPv6: Boolean = isBlockIPv6()
 
     @Volatile
-    private var meteredNetwork = modulesStatus.isNetworkMetered
+    private var meteredNetwork = isMeteredNetwork()
 
     @Volatile
     private var vpnDNS = VpnBuilder.vpnDnsSet
@@ -110,15 +98,8 @@ class ConnectionRecordsConverter @Inject constructor(
 
     private val logRecords = ArrayList<ConnectionLogEntry>()
     private val reverseLookupQueue = ArrayBlockingQueue<String>(REVERSE_LOOKUP_QUEUE_CAPACITY, true)
-    private val pendingReverseLookups = HashSet<String>()
-    private val ipToHostAddressMap = Collections.synchronizedMap(
-        object : LinkedHashMap<String, ReverseLookupResult>(16, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ReverseLookupResult>?): Boolean =
-                size > IP_TO_HOST_ADDRESS_MAP_SIZE
-        }
-    )
+    private val ipToHostAddressMap = mutableMapOf<IpToTime, String>()
     private var task: Job? = null
-    private var conversionTime = 0L
 
     private var firewallEnabled = isFirewallEnabled()
 
@@ -141,7 +122,7 @@ class ConnectionRecordsConverter @Inject constructor(
         if (isRootMode()) {
             executor.submit("ConnectionRecordsConverter init") {
                 try {
-                    updateRootFirewallRules()
+                    updateVars()
                 } catch (e: Exception) {
                     loge("ConnectionRecordsConverter init", e, true)
                 }
@@ -151,28 +132,25 @@ class ConnectionRecordsConverter @Inject constructor(
 
     fun convertRecords(rawRecords: List<ConnectionData>): List<ConnectionLogEntry> {
 
-        updateRuntimeState()
-        conversionTime = SystemClock.elapsedRealtime()
         registerIptablesReceiver()
 
         logRecords.clear()
 
         startReverseLookupQueue()
 
-        val indexes = DnsIndexes()
-        rawRecords.forEach { addRecord(it, indexes) }
+        rawRecords.forEach { addRecord(it) }
 
         return logRecords
     }
 
-    private fun addRecord(rawRecord: ConnectionData, indexes: DnsIndexes) {
+    private fun addRecord(rawRecord: ConnectionData) {
         when (rawRecord) {
-            is DnsRecord -> addDnsRecord(rawRecord, indexes)
-            is PacketRecord -> addPacketRecord(rawRecord, indexes)
+            is DnsRecord -> addDnsRecord(rawRecord)
+            is PacketRecord -> addPacketRecord(rawRecord)
         }
     }
 
-    private fun addDnsRecord(processedDnsRecord: DnsRecord, indexes: DnsIndexes) {
+    private fun addDnsRecord(processedDnsRecord: DnsRecord) {
 
         if (!processedDnsRecord.aName.matches(hostRegex)
             && !processedDnsRecord.qName.matches(hostRegex)
@@ -181,78 +159,91 @@ class ConnectionRecordsConverter @Inject constructor(
             return
         }
 
-        var consumed = false
-        val queryName = processedDnsRecord.qName.ifEmpty { processedDnsRecord.aName }
-        val dnsRecordHost = processedDnsRecord.aName.ifEmpty { processedDnsRecord.qName }
-        val dnsRecordBlocked = isDnsBlocked(processedDnsRecord)
-        val dnsRecordBlockedByIPv6 = dnsRecordBlocked && isDnsBlockedByIPv6(processedDnsRecord)
+        if (logRecords.isEmpty()) {
+            logRecords.add(getDnsLogEntry(processedDnsRecord))
+        } else {
 
-        for (indexed in indexes.matchingQuery(queryName)) {
-            val logEntry = indexed.entry
-            if (logEntry.vpnMode != processedDnsRecord.vpnMode) {
-                continue
-            }
+            var consumed = false
 
-            if (logEntry.blocked == dnsRecordBlocked
-                && logEntry.blockedByIpv6 == dnsRecordBlockedByIPv6
-                && logEntry.domainsChain.indexOf(dnsRecordHost) >= 0
-            ) {
-                if (processedDnsRecord.ip.isNotEmpty() && logEntry.ips.add(processedDnsRecord.ip)) {
-                    indexes.addAddress(processedDnsRecord.ip, indexed)
+            for (i in logRecords.size - 1 downTo 0) {
+
+                val logEntry = if (logRecords[i] is DnsLogEntry) {
+                    logRecords[i]
+                } else {
+                    continue
+                } as DnsLogEntry
+
+                val dnsRecordHost = processedDnsRecord.aName.ifEmpty { processedDnsRecord.qName }
+                val dnsRecordBlocked = isDnsBlocked(processedDnsRecord)
+                val dnsRecordBlockedByIPv6 = if (dnsRecordBlocked) {
+                    isDnsBlockedByIPv6(processedDnsRecord)
+                } else {
+                    false
                 }
-                if (processedDnsRecord.cName.isNotEmpty()
-                    && !logEntry.domainsChain.contains(processedDnsRecord.cName)
+
+                if (logEntry.blocked == dnsRecordBlocked
+                    && logEntry.blockedByIpv6 == dnsRecordBlockedByIPv6
+                    && logEntry.domainsChain.indexOf(dnsRecordHost) >= 0
                 ) {
-                    logEntry.domainsChain.add(
-                        logEntry.domainsChain.indexOf(dnsRecordHost) + 1,
-                        processedDnsRecord.cName
-                    )
-                }
-                consumed = true
-            } else if (logEntry.blocked == dnsRecordBlocked
-                && logEntry.blockedByIpv6 == dnsRecordBlockedByIPv6
-                && processedDnsRecord.cName.isNotEmpty()
-                && logEntry.domainsChain.indexOf(processedDnsRecord.cName) >= 0
-            ) {
-                if (!logEntry.domainsChain.contains(dnsRecordHost)) {
-                    logEntry.domainsChain.add(
-                        logEntry.domainsChain.indexOf(processedDnsRecord.cName),
-                        dnsRecordHost
-                    )
-                }
-                consumed = true
-            }
-
-            //Hide blocked DNSs that later resolved successfully
-            if (logEntry.blocked && !logEntry.blockedByIpv6
-                && logEntry.domainsChain.contains(dnsRecordHost)
-                && !dnsRecordBlocked
-            ) {
-                logEntry.visible = false
-            }
-        }
-
-        if (!consumed) {
-            //Do not add blocked DNSs that were previously resolved successfully
-            val freshEntry = getDnsLogEntry(processedDnsRecord)
-            if (freshEntry.blocked && !freshEntry.blockedByIpv6) {
-                var found = false
-                for (indexed in indexes.matchingQuery(queryName)) {
-                    val logEntry = indexed.entry
-                    if (logEntry.vpnMode == processedDnsRecord.vpnMode && !logEntry.blocked
-                        && logEntry.domainsChain.containsAll(freshEntry.domainsChain)
-                    ) {
-                        found = true
-                        break
+                    if (processedDnsRecord.ip.isNotEmpty()) {
+                        logEntry.ips.add(processedDnsRecord.ip)
                     }
+                    if (processedDnsRecord.cName.isNotEmpty()
+                        && !logEntry.domainsChain.contains(processedDnsRecord.cName)
+                    ) {
+                        logEntry.domainsChain.add(
+                            logEntry.domainsChain.indexOf(dnsRecordHost) + 1,
+                            processedDnsRecord.cName
+                        )
+                    }
+                    consumed = true
+                } else if (logEntry.blocked == dnsRecordBlocked
+                    && logEntry.blockedByIpv6 == dnsRecordBlockedByIPv6
+                    && processedDnsRecord.cName.isNotEmpty()
+                    && logEntry.domainsChain.indexOf(processedDnsRecord.cName) >= 0
+                ) {
+                    if (!logEntry.domainsChain.contains(dnsRecordHost)) {
+                        logEntry.domainsChain.add(
+                            logEntry.domainsChain.indexOf(processedDnsRecord.cName),
+                            dnsRecordHost
+                        )
+                    }
+                    consumed = true
                 }
-                if (!found) {
+
+                //Hide blocked DNSs that later resolved successfully
+                if (logEntry.blocked && !logEntry.blockedByIpv6
+                    && logEntry.domainsChain.contains(dnsRecordHost)
+                    && !dnsRecordBlocked
+                ) {
+                    logEntry.visible = false
+                }
+            }
+
+            if (!consumed) {
+                //Do not add blocked DNSs that were previously resolved successfully
+                val freshEntry = getDnsLogEntry(processedDnsRecord)
+                if (freshEntry.blocked && !freshEntry.blockedByIpv6) {
+                    var found = false
+                    for (i in logRecords.size - 1 downTo 0) {
+                        val logEntry = if (logRecords[i] is DnsLogEntry) {
+                            logRecords[i]
+                        } else {
+                            continue
+                        } as DnsLogEntry
+                        if (!logEntry.blocked
+                            && logEntry.domainsChain.containsAll(freshEntry.domainsChain)
+                        ) {
+                            found = true
+                            break
+                        }
+                    }
+                    if (!found) {
+                        logRecords.add(freshEntry)
+                    }
+                } else {
                     logRecords.add(freshEntry)
-                    indexes.add(queryName, freshEntry)
                 }
-            } else {
-                logRecords.add(freshEntry)
-                indexes.add(queryName, freshEntry)
             }
         }
     }
@@ -278,28 +269,19 @@ class ConnectionRecordsConverter @Inject constructor(
             mutableSetOf()
         }
 
-        val entry = DnsLogEntry(
-            domains,
-            ips,
-            vpnMode = dnsRecord.vpnMode
-        ).also {
+        val entry = DnsLogEntry(domains, ips).also {
             it.time = dnsRecord.time
         }
 
-        addDnsRecordDecision(dnsRecord, entry)
+        addDnsRecordBlocked(dnsRecord, entry)
 
         return entry
     }
 
-    private fun addDnsRecordDecision(dnsRecord: DnsRecord, logEntry: DnsLogEntry) {
+    private fun addDnsRecordBlocked(dnsRecord: DnsRecord, logEntry: DnsLogEntry) {
         if (isDnsBlocked(dnsRecord)) {
             logEntry.blockedByIpv6 = isDnsBlockedByIPv6(dnsRecord)
             logEntry.blocked = true
-            if (dnsRecord.vpnMode) {
-                logEntry.decision = RoutingDecision.BLOCKED_OR_FAILED
-            }
-        } else if (dnsRecord.vpnMode) {
-            logEntry.decision = RoutingDecision.ALLOWED
         }
     }
 
@@ -317,26 +299,28 @@ class ConnectionRecordsConverter @Inject constructor(
                 || dnsRecord.ip == "::"
                 || dnsRecord.ip.contains(":") && blockIPv6
 
-    private fun addPacketRecord(packetRecord: PacketRecord, indexes: DnsIndexes) {
+    private fun addPacketRecord(packetRecord: PacketRecord) {
 
         val packetLogEntry = PacketLogEntry(
             uid = packetRecord.uid,
             saddr = packetRecord.saddr,
             daddr = packetRecord.daddr,
             dport = packetRecord.dport,
-            protocol = packetRecord.protocol,
-            direction = packetRecord.direction
+            protocol = packetRecord.protocol
         ).also {
             it.time = packetRecord.time
-            it.decision = packetRecord.decision
         }
 
-        packetLogEntry.blocked = packetRecord.decision == RoutingDecision.BLOCKED || isUidBlocked(packetRecord)
+        packetLogEntry.blocked = isUidBlocked(packetRecord)
 
         var consumed = false
 
-        for (indexed in indexes.matchingAddress(packetRecord.daddr)) {
-            val logEntry = indexed.entry
+        for (i in logRecords.size - 1 downTo 0) {
+            val logEntry = if (logRecords[i] is DnsLogEntry) {
+                logRecords[i]
+            } else {
+                continue
+            } as DnsLogEntry
 
             if (!logEntry.blocked && logEntry.ips.contains(packetRecord.daddr)) {
                 if (packetLogEntry.dnsLogEntry == null
@@ -355,11 +339,11 @@ class ConnectionRecordsConverter @Inject constructor(
         if (consumed) {
             logRecords.add(packetLogEntry)
         } else if (vpnDNS == null || !vpnDNS.contains(packetRecord.daddr) || !packetRecord.allowed) {
-            if (!meteredNetwork && packetRecord.dport != PLAINTEXT_DNS_PORT
-                && packetRecord.daddr.isNotEmpty() && !isIpInLanRange(packetRecord.daddr)
-            ) {
-                val host = getReverseLookup(packetRecord.daddr, conversionTime)
-                if (!host.isNullOrEmpty() && host != packetRecord.daddr) {
+            if (!meteredNetwork && packetRecord.daddr.isNotEmpty() && !isIpInLanRange(packetRecord.daddr)) {
+                val host = ipToHostAddressMap[IpToTime(packetRecord.daddr)]
+                if (host == null) {
+                    makeReverseLookup(packetRecord.daddr)
+                } else if (host != packetRecord.daddr) {
                     packetLogEntry.reverseDns = host
                 }
             }
@@ -369,29 +353,37 @@ class ConnectionRecordsConverter @Inject constructor(
 
     private fun isUidBlocked(packetRecord: PacketRecord) =
         if (isRootMode() || isFixTTL()) {
-            firewallEnabled && !(compatibilityMode && packetRecord.uid == SPECIAL_UID_KERNEL
+            if (firewallEnabled) {
+                if (compatibilityMode && packetRecord.uid == SPECIAL_UID_KERNEL
                     || isFixTTL() && packetRecord.uid == SPECIAL_UID_KERNEL
                     || packetRecord.uid == SPECIAL_UID_KERNEL
                     && appsSpecialAllowed.contains(SPECIAL_UID_KERNEL)
                     || appsSpecialAllowed.contains(SPECIAL_UID_CONNECTIVITY_CHECK)
                     && connectivityCheckManager.getConnectivityCheckIps()
-                .contains(packetRecord.daddr)
+                        .contains(packetRecord.daddr)
                     || appsSpecialAllowed.contains(SPECIAL_UID_NTP)
-                    && packetRecord.uid == 1000 && packetRecord.dport == SPECIAL_PORT_NTP) && if (isIpInLanRange(
-                    packetRecord.daddr
-                )
-            ) {
-                !appsLanAllowed.contains(packetRecord.uid)
-            } else {
-                if (isTorRunning() && packetRecord.protocol != TCP) {
-                    !appsAllowed.contains(packetRecord.uid) || if (allThroughTor) {
-                        !appsBypassTor.contains(packetRecord.uid)
-                    } else {
-                        appsThroughTor.contains(packetRecord.uid)
-                    }
+                    && packetRecord.uid == 1000 && packetRecord.dport == SPECIAL_PORT_NTP
+                ) {
+                    false
+                } else if (isIpInLanRange(packetRecord.daddr)) {
+                    !appsLanAllowed.contains(packetRecord.uid)
                 } else {
-                    !appsAllowed.contains(packetRecord.uid)
+                    if (isTorRunning() && packetRecord.protocol != TCP) {
+                        if (appsAllowed.contains(packetRecord.uid)) {
+                            if (allThroughTor) {
+                                !appsBypassTor.contains(packetRecord.uid)
+                            } else {
+                                appsThroughTor.contains(packetRecord.uid)
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        !appsAllowed.contains(packetRecord.uid)
+                    }
                 }
+            } else {
+                false
             }
         } else if (firewallEnabled) {
             !packetRecord.allowed
@@ -403,89 +395,60 @@ class ConnectionRecordsConverter @Inject constructor(
         modulesStatus.mode == OperationMode.ROOT_MODE
 
     private fun isPointerRecord(dnsQueryRawRecord: DnsRecord) =
-        dnsQueryRawRecord.aName.endsWith(DNS_REVERSE_LOOKUP_IPV4_SUFFIX)
-                || dnsQueryRawRecord.aName.endsWith(DNS_REVERSE_LOOKUP_IPV6_SUFFIX)
+        dnsQueryRawRecord.aName.endsWith(DNS_REVERSE_LOOKUP_SUFFIX)
 
-    private fun getReverseLookup(ip: String, now: Long): String? = synchronized(ipToHostAddressMap) {
-        val result = ipToHostAddressMap[ip]
-        if (result != null && now < result.expiresAt) {
-            result.host
-        } else {
-            ipToHostAddressMap.remove(ip)
-            if (pendingReverseLookups.add(ip) && !reverseLookupQueue.offer(ip)) {
-                pendingReverseLookups.remove(ip)
-            }
-            null
+    private fun makeReverseLookup(ip: String) {
+        if (!reverseLookupQueue.contains(ip)) {
+            reverseLookupQueue.offer(ip)
         }
     }
 
-    private fun clearQueuedReverseLookups() = synchronized(ipToHostAddressMap) {
-        while (true) {
-            val ip = reverseLookupQueue.poll() ?: break
-            pendingReverseLookups.remove(ip)
-        }
-    }
-
-    @Synchronized
     private fun startReverseLookupQueue() {
 
         if (task?.isCompleted == false) {
             return
         }
 
-        task = executor.baseCoroutineScope.launch(
-            CoroutineName("ConnectionRecordsConverter startReverseLookupQueue") + executor.coroutineExceptionHandler
-        ) {
+        task = executor.submit("ConnectionRecordsConverter startReverseLookupQueue") {
             try {
-                runInterruptible {
-                    while (isActive) {
-                        val ip = reverseLookupQueue.take()
-                        try {
-                            ensureActive()
-                            if (modulesStatus.isNetworkMetered) {
-                                continue
-                            }
 
-                            val host = try {
-                                dnsInteractor.get().reverseResolve(ip).takeUnless { it == ip } ?: ""
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: InterruptedException) {
-                                throw e
-                            } catch (_: IOException) {
-                                ""
-                            } catch (e: Exception) {
-                                loge("ConnectionRecordsConverter reverse lookup", e)
-                                ""
-                            }
+                while (!Thread.currentThread().isInterrupted) {
+                    val ip = reverseLookupQueue.take()
 
-                            ensureActive()
-                            val ttl = if (host.isEmpty()) {
-                                REVERSE_LOOKUP_FAILURE_TTL_MS
-                            } else {
-                                REVERSE_LOOKUP_SUCCESS_TTL_MS
-                            }
-                            ipToHostAddressMap[ip] = ReverseLookupResult(host, SystemClock.elapsedRealtime() + ttl)
-                        } finally {
-                            synchronized(ipToHostAddressMap) {
-                                pendingReverseLookups.remove(ip)
+                    val host = try {
+                        dnsInteractor.get().reverseResolve(ip)
+                    } catch (e: IOException) {
+                        ""
+                    }
+
+                    if (ipToHostAddressMap.size >= IP_TO_HOST_ADDRESS_MAP_SIZE) {
+
+                        ipToHostAddressMap.keys.sortedBy { it.time }.let {
+                            for (i in 0..it.size / 3) {
+                                ipToHostAddressMap.remove(it[i])
                             }
                         }
                     }
+
+                    if (host.isNotEmpty()) {
+                        ipToHostAddressMap[IpToTime(ip, System.currentTimeMillis())] = host
+                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: InterruptedException) {
+
+            } catch (ignored: InterruptedException) {
             } catch (e: Exception) {
                 loge("DNSQueryLogRecordsConverter reverse lookup exception", e)
             }
         }
     }
 
-    @Synchronized
     fun onStop() {
-        task?.cancel()
-        clearQueuedReverseLookups()
+        task?.let {
+            if (!it.isCompleted) {
+                it.cancel()
+                task = null
+            }
+        }
 
         unregisterIptablesReceiver()
     }
@@ -496,12 +459,13 @@ class ConnectionRecordsConverter @Inject constructor(
         modulesStatus.isFixTTL && modulesStatus.mode == OperationMode.ROOT_MODE
                 && !modulesStatus.isUseModulesWithRoot
 
-    private fun isCompatibilityMode() = sharedPreferences.getBoolean(
-        COMPATIBILITY_MODE,
-        false
-    ) && modulesStatus.mode == OperationMode.VPN_MODE
+    private fun isCompatibilityMode() = (sharedPreferences.getBoolean(COMPATIBILITY_MODE, false)
+            || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP)
+            && modulesStatus.mode == OperationMode.VPN_MODE
 
     private fun isBlockIPv6() = sharedPreferences.getBoolean(DNSCRYPT_BLOCK_IPv6, false)
+
+    private fun isMeteredNetwork() = NetworkChecker.isMeteredNetwork(context)
 
     private fun isRouteAllThroughTor() = sharedPreferences.getBoolean(ALL_THROUGH_TOR, true)
 
@@ -525,7 +489,7 @@ class ConnectionRecordsConverter @Inject constructor(
 
                     executor.submit("ConnectionRecordsConverter iptablesReceiver") {
                         try {
-                            updateRootFirewallRules()
+                            updateVars()
                         } catch (e: Exception) {
                             loge("ConnectionRecordsConverter iptablesReceiver", e, true)
                         } finally {
@@ -545,21 +509,14 @@ class ConnectionRecordsConverter @Inject constructor(
         }
     }
 
-    private fun updateRuntimeState() {
+    private fun updateVars() {
+
+        iptablesFirewall.get().prepareUidAllowed(NetworkChecker.isVpnActive(context))
         blockIPv6 = isBlockIPv6()
-        meteredNetwork = modulesStatus.isNetworkMetered
+        meteredNetwork = isMeteredNetwork()
         vpnDNS = VpnBuilder.vpnDnsSet
         firewallEnabled = isFirewallEnabled()
         compatibilityMode = isCompatibilityMode()
-        allThroughTor = isRouteAllThroughTor()
-
-        if (meteredNetwork) {
-            clearQueuedReverseLookups()
-        }
-    }
-
-    private fun updateRootFirewallRules() {
-        iptablesFirewall.get().prepareUidAllowed(NetworkChecker.isVpnActive(context))
 
         val networkAvailable = NetworkChecker.isNetworkAvailable(context)
         appsAllowed.apply {
@@ -581,17 +538,14 @@ class ConnectionRecordsConverter @Inject constructor(
             }
         }
 
+        allThroughTor = isRouteAllThroughTor()
         appsThroughTor.apply {
             clear()
-            addAll(
-                preferenceRepository.getStringSetPreference(UNLOCK_APPS)
-                    .map { it.toLong().toInt() })
+            addAll(preferenceRepository.getStringSetPreference(UNLOCK_APPS).map { it.toLong().toInt() })
         }
         appsBypassTor.apply {
             clear()
-            addAll(
-                preferenceRepository.getStringSetPreference(CLEARNET_APPS)
-                    .map { it.toLong().toInt() })
+            addAll(preferenceRepository.getStringSetPreference(CLEARNET_APPS).map { it.toLong().toInt() })
         }
     }
 
@@ -602,43 +556,28 @@ class ConnectionRecordsConverter @Inject constructor(
         } else {
             Unit
         }
-    } catch (_: Exception) {
+    } catch (ignored: Exception) {
     } finally {
         receiverRegistered = false
     }
 
-    private class IndexedDnsEntry(val entry: DnsLogEntry, val order: Int)
+    private class IpToTime(
+        val ip: String,
+        val time: Long = 0
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (javaClass != other?.javaClass) return false
 
-    private class DnsIndexes {
-        private val queries = HashMap<String, MutableList<IndexedDnsEntry>>()
-        private val addresses = HashMap<String, MutableList<IndexedDnsEntry>>()
-        private var nextOrder = 0
+            other as IpToTime
 
-        fun add(queryName: String, entry: DnsLogEntry) {
-            val indexed = IndexedDnsEntry(entry, nextOrder++)
-            queries.getOrPut(queryName) { ArrayList() }.add(indexed)
-            entry.ips.forEach { addAddress(it, indexed) }
+            if (ip != other.ip) return false
+
+            return true
         }
 
-        fun addAddress(address: String, indexed: IndexedDnsEntry) {
-            if (!indexed.entry.blocked) {
-                addOrdered(addresses.getOrPut(address) { ArrayList() }, indexed)
-            }
+        override fun hashCode(): Int {
+            return ip.hashCode()
         }
-
-        private fun addOrdered(entries: MutableList<IndexedDnsEntry>, indexed: IndexedDnsEntry) {
-            val position = entries.binarySearchBy(indexed.order) { it.order }
-            if (position < 0) {
-                entries.add(-position - 1, indexed)
-            }
-        }
-
-        fun matchingAddress(address: String): List<IndexedDnsEntry> =
-            addresses[address]?.asReversed() ?: emptyList()
-
-        fun matchingQuery(queryName: String): List<IndexedDnsEntry> =
-            queries[queryName]?.asReversed() ?: emptyList()
     }
-
-    private data class ReverseLookupResult(val host: String, val expiresAt: Long)
 }

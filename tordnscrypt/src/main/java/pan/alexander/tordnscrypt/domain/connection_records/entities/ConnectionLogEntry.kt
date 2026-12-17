@@ -14,7 +14,7 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt.domain.connection_records.entities
@@ -24,17 +24,13 @@ import pan.alexander.tordnscrypt.domain.connection_records.entities.ConnectionPr
 sealed class ConnectionLogEntry(
     var time: Long = 0,
     var blocked: Boolean = false
-) {
-    abstract var decision: RoutingDecision
-}
+)
 
 data class DnsLogEntry(
     val domainsChain: MutableList<String>,
     val ips: MutableSet<String>,
     var visible: Boolean = true,
-    var blockedByIpv6: Boolean = false,
-    val vpnMode: Boolean = false,
-    override var decision: RoutingDecision = RoutingDecision.UNSPECIFIED
+    var blockedByIpv6: Boolean = false
 ): ConnectionLogEntry()
 
 data class PacketLogEntry(
@@ -44,7 +40,5 @@ data class PacketLogEntry(
     val dport: Int,
     val protocol: Int = UNDEFINED,
     var reverseDns: String? = null,
-    var dnsLogEntry: DnsLogEntry? = null,
-    val direction: RoutingDirection = RoutingDirection.UNSPECIFIED,
-    override var decision: RoutingDecision = RoutingDecision.UNSPECIFIED
+    var dnsLogEntry: DnsLogEntry? = null
 ): ConnectionLogEntry()

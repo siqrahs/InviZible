@@ -14,7 +14,7 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt;
@@ -93,12 +93,13 @@ import pan.alexander.tordnscrypt.itpd_fragment.ITPDRunFragment;
 import pan.alexander.tordnscrypt.settings.SettingsActivity;
 import pan.alexander.tordnscrypt.tor_fragment.TorRunFragment;
 import pan.alexander.tordnscrypt.utils.ThemeUtils;
+import pan.alexander.tordnscrypt.utils.ap.ApManager;
+import pan.alexander.tordnscrypt.utils.ap.InternetSharingChecker;
 import pan.alexander.tordnscrypt.utils.executors.CachedExecutor;
 import pan.alexander.tordnscrypt.utils.mode.AppModeManagerCallback;
 import pan.alexander.tordnscrypt.utils.preferences.PreferenceKeys;
 import pan.alexander.tordnscrypt.dialogs.Registration;
-import pan.alexander.tordnscrypt.domain.internet_sharing.HotspotState;
-import pan.alexander.tordnscrypt.domain.internet_sharing.InternetSharingInteractor;
+import pan.alexander.tordnscrypt.utils.enums.AccessPointState;
 import pan.alexander.tordnscrypt.utils.enums.ModuleState;
 import pan.alexander.tordnscrypt.utils.enums.OperationMode;
 import pan.alexander.tordnscrypt.utils.enums.VPNReason;
@@ -145,8 +146,9 @@ public class MainActivity extends LangAppCompatActivity
     @Inject
     public Lazy<PathVars> pathVars;
     @Inject
-    public InternetSharingInteractor internetSharing;
-    private final Runnable sharingStateChanged = this::invalidateOptionsMenu;
+    public Provider<InternetSharingChecker> internetSharingChecker;
+    @Inject
+    public Lazy<ApManager> apManager;
     @Inject
     public Lazy<CachedExecutor> executor;
     @Inject
@@ -229,7 +231,6 @@ public class MainActivity extends LangAppCompatActivity
     @Override
     protected void onStart() {
         super.onStart();
-        internetSharing.addListener(sharingStateChanged);
 
         refreshViewPager();
 
@@ -259,7 +260,6 @@ public class MainActivity extends LangAppCompatActivity
         handleMitmAttackWarning();
 
         registerBroadcastReceiver();
-        invalidateMenu();
 
         if (pathVars.get().getAppVersion().equals("gp")) {
             initBilling();
@@ -529,11 +529,11 @@ public class MainActivity extends LangAppCompatActivity
 
     private void switchApIcon(Menu menu) {
 
-        HotspotState apState = internetSharing.getHotspotState();
+        int apState = internetSharingChecker.get().checkApOn();
 
         PreferenceRepository preferences = preferenceRepository.get();
 
-        if (apState == HotspotState.ON) {
+        if (apState == AccessPointState.STATE_ON) {
 
             menu.findItem(R.id.item_hotspot).setIcon(R.drawable.ic_wifi_tethering_green_24dp);
 
@@ -546,7 +546,7 @@ public class MainActivity extends LangAppCompatActivity
 
             }
 
-        } else if (apState == HotspotState.OFF) {
+        } else if (apState == AccessPointState.STATE_OFF) {
             menu.findItem(R.id.item_hotspot).setIcon(R.drawable.ic_portable_wifi_off_white_24dp);
             if (preferences.getBoolPreference(PreferenceKeys.WIFI_ACCESS_POINT_IS_ON)) {
                 preferences.setBoolPreference(PreferenceKeys.WIFI_ACCESS_POINT_IS_ON, false);
@@ -582,8 +582,18 @@ public class MainActivity extends LangAppCompatActivity
         }
 
         newIdentityMenuItem.setVisible(modulesStatus.getTorState() != STOPPED
-                && modulesStatus.getTorState() != FAULT
                 && modulesStatus.getTorState() != ModuleState.UNDEFINED);
+    }
+
+    public void showNewTorIdentityIcon(boolean show) {
+
+        if (newIdentityMenuItem == null || modulesStatus == null) {
+            return;
+        }
+
+        newIdentityMenuItem.setVisible(show);
+
+        invalidateMenu();
     }
 
     private void manageFirewallIcon(Menu menu) {
@@ -640,7 +650,7 @@ public class MainActivity extends LangAppCompatActivity
 
     private void switchHotspot() {
         try {
-            if (internetSharing.toggleHotspot()) {
+            if (apManager.get().configApState()) {
                 checkHotspotState();
             } else if (!isFinishing()) {
                 Intent intent = new Intent(Intent.ACTION_MAIN, null);
@@ -1077,7 +1087,6 @@ public class MainActivity extends LangAppCompatActivity
 
     @Override
     protected void onStop() {
-        internetSharing.removeListener(sharingStateChanged);
         super.onStop();
 
         if (ModulesService.serviceIsRunning && modulesStatus.getMode() == VPN_MODE

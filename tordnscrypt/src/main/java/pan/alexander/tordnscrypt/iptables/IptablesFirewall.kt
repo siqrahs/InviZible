@@ -14,16 +14,16 @@
     You should have received a copy of the GNU General Public License
     along with InviZible Pro.  If not, see <http://www.gnu.org/licenses/>.
 
-    Copyright 2019-2026 by Garmatin Oleksandr invizible.soft@gmail.com
+    Copyright 2019-2025 by Garmatin Oleksandr invizible.soft@gmail.com
  */
 
 package pan.alexander.tordnscrypt.iptables
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import pan.alexander.tordnscrypt.di.SharedPreferencesModule
 import pan.alexander.tordnscrypt.domain.preferences.PreferenceRepository
-import pan.alexander.tordnscrypt.domain.internet_sharing.InternetSharingInteractor
 import pan.alexander.tordnscrypt.iptables.IptablesConstants.*
 import pan.alexander.tordnscrypt.modules.ModulesStatus
 import pan.alexander.tordnscrypt.settings.PathVars
@@ -57,11 +57,10 @@ private const val FIREWALL_RETURN_MARK = 15600
 class IptablesFirewall @Inject constructor(
     private val context: Context,
     private val preferences: PreferenceRepository,
-    @param:Named(SharedPreferencesModule.DEFAULT_PREFERENCES_NAME)
+    @Named(SharedPreferencesModule.DEFAULT_PREFERENCES_NAME)
     private val defaultPreferences: SharedPreferences,
     private val pathVars: PathVars,
-    private val connectivityCheckManager: dagger.Lazy<ConnectivityCheckManager>,
-    private val internetSharing: dagger.Lazy<InternetSharingInteractor>
+    private val connectivityCheckManager: dagger.Lazy<ConnectivityCheckManager>
 ) {
 
     private val numberRegex by lazy { Regex("-?$NUMBER_REGEX") }
@@ -87,8 +86,14 @@ class IptablesFirewall @Inject constructor(
             modulesStatus.setFirewallState(ModuleState.RUNNING, preferences)
         }
 
-        var activeInterface = NetworkChecker.getCurrentActiveInterface(context)
-        val underlyingVpnInterface = if (vpnActive && activeInterface.isNotEmpty()) {
+        var activeInterface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            NetworkChecker.getCurrentActiveInterface(context)
+        } else {
+            ""
+        }
+        val underlyingVpnInterface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+            && vpnActive && activeInterface.isNotEmpty()
+        ) {
             NetworkChecker.getUnderlyingVpnActiveInterface(context).also {
                 if (it.isEmpty()) {
                     activeInterface = ""
@@ -326,22 +331,13 @@ class IptablesFirewall @Inject constructor(
         ).toList()
 
 
-    internal fun getTetheringRules(iptables: String, tetheringActive: Boolean): List<String> =
+    private fun getTetheringRules(iptables: String, tetheringActive: Boolean): List<String> =
         if (tetheringActive) {
             val dnsTetherUid = Utils.getDnsTetherUid(ownUID)
-            listOf(
+            arrayListOf(
                 "$iptables -A $FILTER_OUTPUT_FIREWALL -m owner --uid-owner $dnsTetherUid -p tcp --sport 53 -j RETURN",
                 "$iptables -A $FILTER_OUTPUT_FIREWALL -m owner --uid-owner $dnsTetherUid -p udp --sport 53 -j RETURN"
-            ) + internetSharing.get().getTetheredIpv4Interfaces().flatMap { link ->
-                listOf(
-                    "$iptables -A $FILTER_OUTPUT_FIREWALL -o ${link.name} -s ${link.address}" +
-                            " -d ${link.subnet} -p tcp --sport 53" +
-                            " -m conntrack --ctstate ESTABLISHED -j RETURN",
-                    "$iptables -A $FILTER_OUTPUT_FIREWALL -o ${link.name} -s ${link.address}" +
-                            " -d ${link.subnet} -p udp --sport 53" +
-                            " -m conntrack --ctstate ESTABLISHED -j RETURN"
-                )
-            }
+            )
         } else {
             emptyList()
         }
@@ -443,7 +439,11 @@ class IptablesFirewall @Inject constructor(
             .map { it.toInt() }
             .filter { it <= 2000 }
 
-    fun isCaptivePortalDetected() = NetworkChecker.isCaptivePortalDetected(context)
+    fun isCaptivePortalDetected() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        NetworkChecker.isCaptivePortalDetected(context)
+    } else {
+        false
+    }
 
     fun isWiFiActive() = isWifiActive(context)
 

@@ -26,7 +26,6 @@ import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
-import android.os.Looper;
 import android.os.ResultReceiver;
 
 import androidx.annotation.RequiresApi;
@@ -35,8 +34,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import pan.alexander.tordnscrypt.R;
-import pan.alexander.tordnscrypt.domain.internet_sharing.HotspotState;
-import pan.alexander.tordnscrypt.data.internet_sharing.HotspotControlDataSource;
+import pan.alexander.tordnscrypt.utils.enums.AccessPointState;
 
 import static android.content.Context.CONNECTIVITY_SERVICE;
 import static pan.alexander.tordnscrypt.utils.logger.Logger.loge;
@@ -45,31 +43,40 @@ import static pan.alexander.tordnscrypt.utils.logger.Logger.logi;
 import javax.inject.Inject;
 
 @SuppressLint("PrivateApi")
-public class ApManager implements HotspotControlDataSource {
+public class ApManager {
     private final Context context;
-    private final AndroidInternetSharingDataSource networks;
+    private final InternetSharingChecker checker;
     private static Object mReservation;
 
     @Inject
-    public ApManager(Context context, AndroidInternetSharingDataSource networks) {
+    public ApManager(Context context, InternetSharingChecker checker) {
         this.context = context;
-        this.networks = networks;
+        this.checker = checker;
     }
 
     //check whether wifi hotspot on or off
-    private HotspotState isApOn() {
-        return networks.getLocalNetworkState().getHotspotState();
+    private int isApOn() {
+        return checker.checkApOn();
+    }
+
+    public int confirmApState() {
+        checker.updateData();
+
+        if (checker.isApOn()) {
+            return AccessPointState.STATE_ON;
+        } else {
+            return AccessPointState.STATE_OFF;
+        }
     }
 
     // toggle wifi hotspot on or off
-    @Override
-    public boolean toggleHotspot() {
+    public boolean configApState() {
         boolean result = false;
 
         try {
             WifiManager wifiManager = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             // if WiFi is on, turn it off
-            if (isApOn() == HotspotState.ON) {
+            if (isApOn() == AccessPointState.STATE_ON) {
                 if (wifiManager != null) {
                     wifiManager.setWifiEnabled(false);
                 }
@@ -98,10 +105,10 @@ public class ApManager implements HotspotControlDataSource {
                 Method wifiApConfigurationMethod = wifiManager.getClass().getMethod("getWifiApConfiguration");
                 WifiConfiguration netConfig = (WifiConfiguration) wifiApConfigurationMethod.invoke(wifiManager);
                 Method method = wifiManager.getClass().getMethod("setWifiApEnabled", WifiConfiguration.class, boolean.class);
-                HotspotState apState = isApOn();
-                if (apState == HotspotState.ON) {
+                int apState = isApOn();
+                if (apState == AccessPointState.STATE_ON) {
                     method.invoke(wifiManager, netConfig, false);
-                } else if (apState == HotspotState.OFF) {
+                } else if (apState == AccessPointState.STATE_OFF) {
                     method.invoke(wifiManager, netConfig, true);
                 }
                 result = true;
@@ -122,15 +129,15 @@ public class ApManager implements HotspotControlDataSource {
             ConnectivityManager connectivityManager = (ConnectivityManager) context.getSystemService
                     (CONNECTIVITY_SERVICE);
 
-            HotspotState apState = isApOn();
-            if (apState == HotspotState.OFF) {
+            int apState = isApOn();
+            if (apState == AccessPointState.STATE_OFF) {
                 @SuppressLint("SoonBlockedPrivateApi")
                 Field internalConnectivityManagerField = ConnectivityManager.class.getDeclaredField("mService");
                 internalConnectivityManagerField.setAccessible(true);
 
                 callStartTethering(internalConnectivityManagerField.get(connectivityManager));
 
-            } else if (apState == HotspotState.ON) {
+            } else if (apState == AccessPointState.STATE_ON) {
                 Method stopTetheringMethod = connectivityClass.getDeclaredMethod("stopTethering", int.class);
                 stopTetheringMethod.invoke(connectivityManager, 0);
             }
@@ -150,8 +157,8 @@ public class ApManager implements HotspotControlDataSource {
         boolean result = false;
 
         try {
-            HotspotState apState = isApOn();
-            if (apState == HotspotState.OFF) {
+            int apState = isApOn();
+            if (apState == AccessPointState.STATE_OFF) {
                 WifiManager manager = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
 
                 if (manager != null) {
@@ -175,9 +182,9 @@ public class ApManager implements HotspotControlDataSource {
                             super.onFailed(reason);
                             logi("Wifi Hotspot onFailed: ");
                         }
-                    }, new Handler(Looper.getMainLooper()));
+                    }, new Handler());
                 }
-            } else if (apState == HotspotState.ON) {
+            } else if (apState == AccessPointState.STATE_ON) {
                 if (mReservation instanceof WifiManager.LocalOnlyHotspotReservation) {
                     ((WifiManager.LocalOnlyHotspotReservation) mReservation).close();
                     mReservation = null;
