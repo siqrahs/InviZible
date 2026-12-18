@@ -49,10 +49,10 @@ public class ServiceAccessibilityMonitor extends AccessibilityService {
     }
 
     @Override
-    public void onUnbind(Intent intent) {
+    public boolean onUnbind(Intent intent) {
         instance = null;
         releaseWakeLock();
-        super.onUnbind(intent);
+        return super.onUnbind(intent);
     }
 
     @Override
