@@ -188,6 +188,9 @@
     <string name="pref_common_show_notification">Show notification</string>
     <string name="pref_common_wakelock">Prevent device sleep</string>
     <string name="pref_common_wakelock_summ">Do not allow the device to fall into doze mode. May be useful when using HOTSPOT. Drains the battery!</string>
+    <string name="pref_common_accessibility_service">Accessibility service</string>
+    <string name="pref_common_accessibility_service_summ">Enable accessibility service to keep InviZible running in the background and automatically recover if the system stops the service. May drain battery!</string>
+    <string name="accessibility_service_description">InviZible Accessibility Service. Memantau dan memulihkan service VPN jika sistem mematikannya.</string>
     <string name="pref_common_compatibility_mode">Compatibility mode</string>
     <string name="pref_common_compatibility_mode_summ">Enable if your device with a custom rom and the connection is lost when you press the START button</string>
     <string name="pref_common_show_help">Help messages</string>

@@ -187,4 +187,7 @@ public interface PreferenceKeys {
     String PROXIFY_DNSCRYPT = "ProxifyDNSCrypt";
     String PROXIFY_TOR = "ProxifyTor";
     String PROXIFY_I2PD = "ProxifyITPD";
+
+    //Accessibility Service (mempertahankan service tetap berjalan)
+    String ACCESSIBILITY_SERVICE = "swAccessibilityService";
 }

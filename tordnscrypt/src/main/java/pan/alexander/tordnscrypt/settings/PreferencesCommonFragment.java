@@ -27,6 +27,7 @@ import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 
 import androidx.annotation.NonNull;
 import androidx.fragment.app.DialogFragment;
@@ -428,6 +429,18 @@ public class PreferencesCommonFragment extends PreferenceFragmentCompat
                 modulesStatus.setIptablesRulesUpdateRequested(context, true);
                 break;
             case "swWakelock":
+                ModulesAux.requestModulesStatusUpdate(context);
+                break;
+            case "swAccessibilityService":
+                boolean accessibilityEnabled = Boolean.parseBoolean(newValue.toString());
+                if (accessibilityEnabled) {
+                    Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+                    try {
+                        getActivity().startActivity(intent);
+                    } catch (Exception e) {
+                        loge("PreferencesCommonFragment accessibility settings", e);
+                    }
+                }
                 ModulesAux.requestModulesStatusUpdate(context);
                 break;
             case ARP_SPOOFING_DETECTION:
